@@ -1,25 +1,27 @@
 {
   "name": "npm-import-validator",
   "displayName": "NPM Import Validator",
-  "description": "Validates imported packages against npm registry good if your doing vibe coding",
-  "version": "1.1.2",
+  "description": "Validates npm imports and protects vibe-coded apps from look-alike (homograph), typosquatted, slopsquatted and known-malicious packages",
+  "version": "1.2.0",
   "author": {
     "name": "Antonio Cárdenas",
     "email": "me@yeou.dev"
   },
   "icon": "resources/vscode-icon.png",
   "engines": {
-    "vscode": "^1.80.0"
+    "vscode": "^1.82.0"
   },
   "categories": [
     "Linters",
+    "Security",
     "Other"
   ],
   "activationEvents": [
     "onLanguage:javascript",
     "onLanguage:javascriptreact",
     "onLanguage:typescript",
-    "onLanguage:typescriptreact"
+    "onLanguage:typescriptreact",
+    "workspaceContains:**/package.json"
   ],
   "main": "./dist/extension.js",
   "contributes": {
@@ -49,6 +51,14 @@
         "title": "Open NPM Package Page"
       },
       {
+        "command": "npm-import-validator.openSocketPage",
+        "title": "Inspect Package on Socket.dev"
+      },
+      {
+        "command": "npm-import-validator.trustPackage",
+        "title": "Trust Package in NPM Import Validator"
+      },
+      {
         "command": "npm-import-validator.showAllImports",
         "title": "Show All NPM Imports"
       },
@@ -69,6 +79,66 @@
           "type": "boolean",
           "default": true,
           "description": "Validate imports when a file is opened"
+        },
+        "npmImportValidator.validateOnType": {
+          "type": "boolean",
+          "default": true,
+          "description": "Re-validate imports while typing (debounced 500 ms)"
+        },
+        "npmImportValidator.enableSecurityChecks": {
+          "type": "boolean",
+          "default": true,
+          "description": "Master switch for supply-chain security checks (homographs, typosquatting, slopsquatting, install scripts, advisories)"
+        },
+        "npmImportValidator.enableHomographDetection": {
+          "type": "boolean",
+          "default": true,
+          "description": "Flag package names that use look-alike letters from other alphabets (Cyrillic, Greek, ...), invisible/zero-width or bidi characters, or Punycode"
+        },
+        "npmImportValidator.enableTyposquatDetection": {
+          "type": "boolean",
+          "default": true,
+          "description": "Flag misspellings, delimiter swaps, missing scopes and suspicious affixes around popular or project packages"
+        },
+        "npmImportValidator.enableTrustAnalysis": {
+          "type": "boolean",
+          "default": true,
+          "description": "Use registry signals (package age, downloads, install scripts, deprecation) to flag undeclared packages that look like AI-hallucination (slopsquatting) traps"
+        },
+        "npmImportValidator.checkOsvVulnerabilities": {
+          "type": "boolean",
+          "default": true,
+          "description": "Query OSV.dev for known malicious packages (MAL-*) and security advisories affecting the installed or latest version"
+        },
+        "npmImportValidator.securitySeverityLevel": {
+          "type": "string",
+          "enum": [
+            "error",
+            "warning",
+            "info"
+          ],
+          "default": "error",
+          "description": "Diagnostic severity for critical/high security findings (medium findings are warnings, low are info)"
+        },
+        "npmImportValidator.trustedPackages": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Package names you have verified; they are never reported as homographs, typosquats or slopsquats (malware advisories still apply)"
+        },
+        "npmImportValidator.newPackageAgeThresholdDays": {
+          "type": "number",
+          "default": 30,
+          "minimum": 0,
+          "description": "Undeclared packages first published within this many days are treated as a slopsquatting risk"
+        },
+        "npmImportValidator.minDownloadsThreshold": {
+          "type": "number",
+          "default": 100,
+          "minimum": 0,
+          "description": "Undeclared packages with fewer monthly downloads than this are treated as a slopsquatting risk"
         },
         "npmImportValidator.ignoredPackages": {
           "type": "array",
@@ -169,12 +239,12 @@
         "npmImportValidator.excludeCommonFrameworks": {
           "type": "boolean",
           "default": true,
-          "description": "Exclude common frameworks like React, Angular, Next.js, and Vue"
+          "description": "Skip generated framework output folders (.nuxt, .svelte-kit, .output, .vercel, .turbo, coverage)"
         },
         "npmImportValidator.excludeReactNextjs": {
           "type": "boolean",
           "default": true,
-          "description": "Exclude React, Next.js, and their associated folders"
+          "description": "Skip generated React/Next.js output folders (.next, .expo)"
         },
         "npmImportValidator.excludeOtherExtensions": {
           "type": "boolean",
@@ -192,7 +262,7 @@
             "@/",
             "~"
           ],
-          "description": "Path aliases used in your project to identify local imports"
+          "description": "Extra path-alias prefixes treated as local imports (tsconfig/jsconfig compilerOptions.paths are detected automatically)"
         }
       }
     },
@@ -255,12 +325,22 @@
       "view/item/context": [
         {
           "command": "npm-import-validator.showPackageInfo",
-          "when": "viewItem == import || viewItem == invalidImport || viewItem == projectImport || viewItem == frameworkImport",
+          "when": "viewItem == import || viewItem == invalidImport || viewItem == projectImport || viewItem == frameworkImport || viewItem == invalidFrameworkImport || viewItem == securityImport",
           "group": "inline"
         },
         {
           "command": "npm-import-validator.openNpmPage",
-          "when": "viewItem == import || viewItem == projectImport || viewItem == frameworkImport",
+          "when": "viewItem == import || viewItem == projectImport || viewItem == frameworkImport || viewItem == securityImport",
+          "group": "inline"
+        },
+        {
+          "command": "npm-import-validator.openSocketPage",
+          "when": "viewItem == securityImport || viewItem == import || viewItem == projectImport",
+          "group": "inline"
+        },
+        {
+          "command": "npm-import-validator.trustPackage",
+          "when": "viewItem == securityImport",
           "group": "inline"
         }
       ]
@@ -273,15 +353,16 @@
     "package": "webpack --mode production --devtool source-map",
     "compile-tests": "tsc -p . --outDir out",
     "watch-tests": "tsc -p . -w --outDir out",
-    "pretest": "npm run compile-tests && npm run compile && npm run lint",
     "lint": "eslint src --ext ts",
-    "test": "node ./out/test/runTest.js"
+    "test": "npm run test:unit",
+    "test:unit": "tsc -p tsconfig.unit.json && mocha \"out-unit/test/**/*.test.js\"",
+    "pretest": "npm run compile && npm run lint"
   },
   "devDependencies": {
     "@types/glob": "^8.1.0",
     "@types/mocha": "^10.0.1",
-    "@types/node": "16.x",
-    "@types/vscode": "^1.80.0",
+    "@types/node": "^18.19.0",
+    "@types/vscode": "~1.82.0",
     "@typescript-eslint/eslint-plugin": "^5.59.1",
     "@typescript-eslint/parser": "^5.59.1",
     "@vscode/test-electron": "^2.3.0",
@@ -293,10 +374,5 @@
     "webpack": "^5.81.0",
     "webpack-cli": "^5.0.2"
   },
-  "dependencies": {
-    "node-fetch": "^3.3.2",
-    "esprima": "^4.0.1",
-    "semver": "^7.5.4",
-    "marked": "^9.1.5"
-  }
+  "dependencies": {}
 }

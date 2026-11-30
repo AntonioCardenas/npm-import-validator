@@ -6,7 +6,12 @@
  * Pure TypeScript with zero VS Code runtime dependencies.
  */
 
-import { POPULAR_PACKAGES, POPULAR_PACKAGES_LIST, WELL_KNOWN_SCOPED_PACKAGES } from "../popularPackages";
+import {
+  KNOWN_LEGITIMATE_LOOKALIKES,
+  POPULAR_PACKAGES,
+  POPULAR_PACKAGES_LIST,
+  WELL_KNOWN_SCOPED_PACKAGES,
+} from "../popularPackages";
 import {
   analyzePackageSecurity,
   ConfusableCharDetail,
@@ -21,6 +26,7 @@ import {
 } from "../securityAnalyzer";
 
 export {
+  KNOWN_LEGITIMATE_LOOKALIKES,
   POPULAR_PACKAGES,
   POPULAR_PACKAGES_LIST,
   WELL_KNOWN_SCOPED_PACKAGES,
@@ -95,6 +101,15 @@ export interface AnalyzeImportSecurityOptions {
 const VALID_NPM_PACKAGE_NAME_REGEX =
   /^(@[a-z0-9-~][a-z0-9-._~]*\/)?[a-z0-9-~][a-z0-9-._~]*$/;
 
+/**
+ * True when `name` could be published to the npm registry today (lowercase, URL-safe,
+ * <= 214 chars). Names that fail this can never exist on npm, so callers can skip the
+ * registry round-trip.
+ */
+export function isValidNpmPackageName(name: string): boolean {
+  return name.length > 0 && name.length <= 214 && VALID_NPM_PACKAGE_NAME_REGEX.test(name);
+}
+
 function mapIssueTypeToFindingKind(type: SecurityIssueType): SecurityIssueKind {
   switch (type) {
     case "homograph":
@@ -147,8 +162,30 @@ export function analyzeImportSecurity(
   metadata?: TrustMetadataInput | null,
   options?: AnalyzeImportSecurityOptions
 ): SecurityFinding[] {
+  return analyzeImportSecurityDetailed(packageName, metadata, options).findings;
+}
+
+export interface DetailedImportSecurity {
+  /** Raw analyzer output (`ImportResult.security`). */
+  result: SecurityAnalysisResult;
+  /** UI-facing findings, including structural name validation (`ImportResult.securityFindings`). */
+  findings: SecurityFinding[];
+}
+
+/**
+ * Same analysis as `analyzeImportSecurity`, but also returns the underlying
+ * `SecurityAnalysisResult` so callers can populate both result shapes in one pass.
+ */
+export function analyzeImportSecurityDetailed(
+  packageName: string,
+  metadata?: TrustMetadataInput | null,
+  options?: AnalyzeImportSecurityOptions
+): DetailedImportSecurity {
   if (options?.enableSecurityChecks === false || !packageName) {
-    return [];
+    return {
+      result: { packageName, highestRisk: "none", isSuspicious: false, issues: [] },
+      findings: [],
+    };
   }
 
   const normalizedMetadata: RegistryTrustMetadata | undefined =
@@ -194,8 +231,13 @@ export function analyzeImportSecurity(
   const isTrusted =
     packageName === packageName.toLowerCase() && trustedSet.has(packageName.toLowerCase());
 
+  // Legacy registry names (e.g. `JSONStream`) predate the lowercase rule: if the
+  // registry knows the package, its name is valid by definition.
+  const knownToRegistry = metadata?.existsOnNpm === true;
+
   if (
     !isTrusted &&
+    !knownToRegistry &&
     findings.length === 0 &&
     (packageName.length > 214 || !VALID_NPM_PACKAGE_NAME_REGEX.test(packageName))
   ) {
@@ -217,5 +259,5 @@ export function analyzeImportSecurity(
     });
   }
 
-  return findings;
+  return { result, findings };
 }

@@ -3,7 +3,7 @@ import * as assert from "assert";
 import {
   extractPackageName,
   isBuiltinModule,
-  isLocalOrAliasSpecifier,
+  isLocalSpecifier,
   parseImports,
   parsePackageJsonDependencies,
 } from "../importParser";
@@ -92,23 +92,23 @@ describe("importParser", () => {
     });
   });
 
-  describe("isLocalOrAliasSpecifier", () => {
+  describe("isLocalSpecifier", () => {
     it("identifies relative, absolute, subpath, URL, and alias specifiers", () => {
-      assert.strictEqual(isLocalOrAliasSpecifier("./utils"), true);
-      assert.strictEqual(isLocalOrAliasSpecifier("../shared/types"), true);
-      assert.strictEqual(isLocalOrAliasSpecifier("."), true);
-      assert.strictEqual(isLocalOrAliasSpecifier(".."), true);
-      assert.strictEqual(isLocalOrAliasSpecifier("/abs/module"), true);
-      assert.strictEqual(isLocalOrAliasSpecifier("#internal/db"), true);
-      assert.strictEqual(isLocalOrAliasSpecifier("https://esm.sh/react"), true);
-      assert.strictEqual(isLocalOrAliasSpecifier("@/components/Button"), true);
-      assert.strictEqual(isLocalOrAliasSpecifier("~/lib/auth"), true);
+      assert.strictEqual(isLocalSpecifier("./utils"), true);
+      assert.strictEqual(isLocalSpecifier("../shared/types"), true);
+      assert.strictEqual(isLocalSpecifier("."), true);
+      assert.strictEqual(isLocalSpecifier(".."), true);
+      assert.strictEqual(isLocalSpecifier("/abs/module"), true);
+      assert.strictEqual(isLocalSpecifier("#internal/db"), true);
+      assert.strictEqual(isLocalSpecifier("https://esm.sh/react"), true);
+      assert.strictEqual(isLocalSpecifier("@/components/Button"), true);
+      assert.strictEqual(isLocalSpecifier("~/lib/auth"), true);
       assert.strictEqual(
-        isLocalOrAliasSpecifier("@app/config", ["@app/*"]),
+        isLocalSpecifier("@app/config", ["@app/*"]),
         true
       );
       assert.strictEqual(
-        isLocalOrAliasSpecifier("@babel/core", ["@app/*"]),
+        isLocalSpecifier("@babel/core", ["@app/*"]),
         false
       );
     });

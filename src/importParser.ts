@@ -1672,7 +1672,8 @@ export function parsePackageJsonDependencies(jsonText: string): ParsedImport[] {
             valTok.value
           );
           if (!shouldSkip) {
-            const isAlias = targetPackage !== keyTok.value;
+            // rawSpecifier always mirrors the key text at specifierLocation; for
+            // `npm:` aliases packageName resolves to the real registry package.
             const rawSpecifier = keyTok.value;
             const packageName = extractPackageName(targetPackage);
             if (packageName) {
@@ -1685,7 +1686,7 @@ export function parsePackageJsonDependencies(jsonText: string): ParsedImport[] {
               const statementEndOffset = valTok.end;
 
               results.push({
-                rawSpecifier: isAlias ? targetPackage : rawSpecifier,
+                rawSpecifier,
                 packageName,
                 importType: "package-json",
                 isTypeOnly: keyTok.value.startsWith("@types/"),

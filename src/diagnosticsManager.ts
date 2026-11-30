@@ -59,7 +59,10 @@ export interface UpstreamSecurityAnalysisResult {
 }
 
 export interface ExtendedImportResult
-  extends Omit<ImportResult, "importType" | "packageInfo"> {
+  extends Omit<
+    ImportResult,
+    "importType" | "packageInfo" | "security" | "securityFindings"
+  > {
   rawSpecifier?: string;
   specifierRange?: vscode.Range;
   packageInfo: ExtendedPackageInfo | null;

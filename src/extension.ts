@@ -301,8 +301,14 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   context.subscriptions.push(
     vscode.commands.registerCommand(
       "npm-import-validator.trustPackage",
-      async (packageNameArg?: string, documentUri?: vscode.Uri) => {
-        let packageName = packageNameArg;
+      async (
+        packageNameArg?: string | { importResult?: { importName?: string } },
+        documentUri?: vscode.Uri
+      ) => {
+        let packageName =
+          typeof packageNameArg === "string"
+            ? packageNameArg
+            : packageNameArg?.importResult?.importName;
         if (!packageName) {
           const resolved =
             await commandManager.resolvePackageNameFromEditorOrPrompt(
