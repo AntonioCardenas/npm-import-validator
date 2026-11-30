@@ -626,3 +626,38 @@ export const MISSING_SCOPE_PACKAGES: ReadonlyMap<string, string> = new Map<strin
   ["planetscale-database", "@planetscale/database"],
   ["libsql-client", "@libsql/client"]
 ]);
+
+/**
+ * Alias used by the security analyzer: unscoped name -> canonical scoped package.
+ */
+export const WELL_KNOWN_SCOPED_PACKAGES: ReadonlyMap<string, string> = MISSING_SCOPE_PACKAGES;
+
+/**
+ * Legitimate, long-established packages whose names happen to sit within edit distance
+ * of a popular package or match an unscoped alias of a scoped one. They are never
+ * reported as typosquats or scope confusion (registry/OSV checks still apply).
+ */
+export const KNOWN_LEGITIMATE_LOOKALIKES: ReadonlySet<string> = new Set<string>([
+  "nest",
+  "cuid",
+  "enquirer",
+  "csv-parser",
+  "react-query",
+  "react-table",
+  "react-virtual",
+  "heroicons",
+  "jest-dom",
+  "preact",
+  "redis",
+  "redux",
+  "vuex",
+  "chai",
+  "nock",
+  "got",
+]);
+
+/**
+ * Monthly download count above which a package is considered established in its own
+ * right; name-similarity findings against it are downgraded to informational.
+ */
+export const ESTABLISHED_PACKAGE_MONTHLY_DOWNLOADS = 250_000;

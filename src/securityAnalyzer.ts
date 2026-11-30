@@ -14,7 +14,12 @@
  * Zero VS Code runtime dependencies so this module can run in Node unit tests, CLIs, and MCP tools.
  */
 
-import { POPULAR_PACKAGES, WELL_KNOWN_SCOPED_PACKAGES } from "./popularPackages";
+import {
+  ESTABLISHED_PACKAGE_MONTHLY_DOWNLOADS,
+  KNOWN_LEGITIMATE_LOOKALIKES,
+  POPULAR_PACKAGES,
+  WELL_KNOWN_SCOPED_PACKAGES,
+} from "./popularPackages";
 
 export type SecurityRiskLevel = "critical" | "high" | "medium" | "low" | "none";
 
@@ -966,9 +971,12 @@ export function analyzePackageSecurity(
   // Skip if homograph/zero-width already caught it, or if exact match in POPULAR_PACKAGES / trustedPackages
   if (enableTyposquat && !detectedInvisibleOrHomograph && !isExplicitlyTrusted) {
     const lowerPkg = trimmed.toLowerCase();
-    const isExactPopular = trimmed === lowerPkg && POPULAR_PACKAGES.has(lowerPkg);
+    const isExactPopular =
+      trimmed === lowerPkg &&
+      (POPULAR_PACKAGES.has(lowerPkg) || KNOWN_LEGITIMATE_LOOKALIKES.has(lowerPkg));
 
     if (!isExactPopular) {
+      const issueCountBeforeSquatChecks = issues.length;
       let matchedSquat = false;
 
       // 2a. Missing or confused @scope on well-known scoped packages
@@ -1062,6 +1070,24 @@ export function analyzePackageSecurity(
             });
             break;
           }
+        }
+      }
+
+      // 2d. Established packages (high registry adoption) that merely resemble a popular
+      // name are legitimate projects in their own right: keep the hint, drop the alarm.
+      if (
+        metadata?.downloads !== undefined &&
+        metadata.downloads >= ESTABLISHED_PACKAGE_MONTHLY_DOWNLOADS
+      ) {
+        for (let i = issueCountBeforeSquatChecks; i < issues.length; i++) {
+          const issue = issues[i];
+          issues[i] = {
+            ...issue,
+            risk: "low",
+            message: `${issue.message} ('${packageName}' is an established package with ${metadata.downloads.toLocaleString(
+              "en-US"
+            )} monthly downloads, so this is likely intentional.)`,
+          };
         }
       }
     }
