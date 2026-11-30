@@ -1,21 +1,50 @@
 import * as vscode from "vscode";
+import * as path from "path";
 import { ImportValidator } from "./importValidator";
-import { DiagnosticsManager } from "./diagnosticsManager";
+import {
+  DiagnosticsManager,
+  type ExtendedImportResult,
+  getEffectiveSecurityFindings,
+  getNpmPackageUrl,
+  getSocketPackageUrl,
+} from "./diagnosticsManager";
 import { StatusBarManager } from "./statusBarManager";
 import { CommandManager } from "./commandManager";
 import { PackageInfoProvider } from "./packageInfoProvider";
 import { ImportsTreeDataProvider } from "./importsTreeDataProvider";
 import { CodeLensProvider } from "./codeLensProvider";
+import { CodeActionsProvider } from "./codeActionsProvider";
+import { HoverProvider } from "./hoverProvider";
 import { FileProcessor } from "./fileProcessor";
 import { ensureActivation } from "./activation";
 import { StatisticsTreeDataProvider } from "./statisticsTreeDataProvider";
 import { SettingsTreeDataProvider } from "./settingsTreeDataProvider";
 
-// Extension activation
-export async function activate(context: vscode.ExtensionContext) {
+interface ExtendedStats {
+  totalFiles: number;
+  processedFiles: number;
+  skippedFiles: number;
+  totalImports: number;
+  validImports: number;
+  invalidImports: number;
+  projectImports: number;
+  frameworkImports: number;
+  processingTime: number;
+  securityWarnings?: number;
+  suspiciousImports?: number;
+}
+
+const SUPPORTED_CODE_SELECTORS: vscode.DocumentSelector = [
+  { language: "javascript" },
+  { language: "javascriptreact" },
+  { language: "typescript" },
+  { language: "typescriptreact" },
+  { language: "json", pattern: "**/package.json" },
+];
+
+export async function activate(context: vscode.ExtensionContext): Promise<void> {
   console.log("NPM Import Validator is now active");
 
-  // Ensure proper activation
   const activationSuccessful = await ensureActivation();
   if (!activationSuccessful) {
     vscode.window.showErrorMessage(
@@ -23,7 +52,7 @@ export async function activate(context: vscode.ExtensionContext) {
     );
   }
 
-  // Create instances of our managers and providers
+  // Create instances of managers and providers
   const packageInfoProvider = new PackageInfoProvider(context.globalState);
   const validator = new ImportValidator(packageInfoProvider);
   const diagnosticsManager = new DiagnosticsManager();
@@ -48,6 +77,50 @@ export async function activate(context: vscode.ExtensionContext) {
   );
   const settingsTreeDataProvider = new SettingsTreeDataProvider();
   const codeLensProvider = new CodeLensProvider(validator, packageInfoProvider);
+  const codeActionsProvider = new CodeActionsProvider(diagnosticsManager);
+  const hoverProvider = new HoverProvider(validator);
+
+  // Debounce timers for live typing validation
+  const debounceTimers = new Map<string, NodeJS.Timeout>();
+
+  const updateDocumentStatusSummary = async (
+    document: vscode.TextDocument
+  ): Promise<void> => {
+    const results = (await validator.validateDocument(
+      document
+    )) as ExtendedImportResult[];
+    const external = results.filter((r) => !r.isBuiltin);
+    const suspiciousCount = external.filter(
+      (r) => getEffectiveSecurityFindings(r).length > 0
+    ).length;
+    const invalidCount = external.filter(
+      (r) => !r.existsOnNpm && !r.isInProject
+    ).length;
+    statusBarManager.setValidationSummary(invalidCount, suspiciousCount);
+  };
+
+  const validateAndRefreshDocument = async (
+    document: vscode.TextDocument
+  ): Promise<void> => {
+    if (isPackageJsonDocument(document)) {
+      // Directly validate package.json even if FileProcessor skips non-JS/TS extensions
+      statusBarManager.setValidating();
+      try {
+        const results = await validator.validateDocument(document);
+        diagnosticsManager.updateDiagnostics(document, results);
+        await updateDocumentStatusSummary(document);
+      } catch (err) {
+        console.error("Error validating package.json:", err);
+        statusBarManager.setError();
+      }
+    } else if (fileProcessor.shouldProcessFile(document.uri.fsPath)) {
+      await fileProcessor.processFile(document);
+      await updateDocumentStatusSummary(document);
+    }
+    importsTreeDataProvider.refresh();
+    statisticsTreeDataProvider.refresh();
+    codeLensProvider.refresh();
+  };
 
   // Register tree views
   const importsTreeView = vscode.window.createTreeView("npmImports", {
@@ -65,19 +138,18 @@ export async function activate(context: vscode.ExtensionContext) {
     showCollapseAll: true,
   });
 
-  // Store the tree views in context.subscriptions to ensure proper disposal
   context.subscriptions.push(
+    diagnosticsManager,
     importsTreeView,
     statisticsTreeView,
     settingsTreeView
   );
 
-  // Make sure the tree data providers are properly initialized
   importsTreeDataProvider.refresh();
   statisticsTreeDataProvider.refresh();
   settingsTreeDataProvider.refresh();
 
-  // Register code lens provider
+  // Register language providers: CodeLens, CodeActions (Quick Fixes), and Hover
   context.subscriptions.push(
     vscode.languages.registerCodeLensProvider(
       [
@@ -87,6 +159,17 @@ export async function activate(context: vscode.ExtensionContext) {
         { language: "typescriptreact" },
       ],
       codeLensProvider
+    ),
+    vscode.languages.registerCodeActionsProvider(
+      SUPPORTED_CODE_SELECTORS,
+      codeActionsProvider,
+      {
+        providedCodeActionKinds: CodeActionsProvider.providedCodeActionKinds,
+      }
+    ),
+    vscode.languages.registerHoverProvider(
+      SUPPORTED_CODE_SELECTORS,
+      hoverProvider
     )
   );
 
@@ -97,12 +180,10 @@ export async function activate(context: vscode.ExtensionContext) {
       async () => {
         const editor = vscode.window.activeTextEditor;
         if (editor && isValidFileType(editor.document)) {
-          await fileProcessor.processFile(editor.document);
-          importsTreeDataProvider.refresh();
-          statisticsTreeDataProvider.refresh();
+          await validateAndRefreshDocument(editor.document);
         } else {
           vscode.window.showInformationMessage(
-            "No active JavaScript or TypeScript file to validate."
+            "No active JavaScript, TypeScript, or package.json file to validate."
           );
         }
       }
@@ -113,14 +194,21 @@ export async function activate(context: vscode.ExtensionContext) {
     vscode.commands.registerCommand(
       "npm-import-validator.validateWorkspace",
       async () => {
-        const stats = await fileProcessor.processWorkspace(true);
+        const stats = (await fileProcessor.processWorkspace(
+          true
+        )) as ExtendedStats;
+        const secWarnings =
+          stats.securityWarnings ?? stats.suspiciousImports ?? 0;
+        const secSuffix =
+          secWarnings > 0 ? `, ${secWarnings} security warnings` : "";
         vscode.window.showInformationMessage(
           `Validation complete: ${stats.processedFiles} files processed, ` +
-            `${stats.totalImports} imports found, ${stats.invalidImports} invalid imports, ` +
-            `${stats.projectImports} project imports.`
+            `${stats.totalImports} imports found, ${stats.invalidImports} invalid imports` +
+            `${secSuffix}, ${stats.projectImports} project imports.`
         );
         importsTreeDataProvider.refresh();
         statisticsTreeDataProvider.refresh();
+        codeLensProvider.refresh();
       }
     )
   );
@@ -140,6 +228,9 @@ export async function activate(context: vscode.ExtensionContext) {
       validator.clearCaches();
       packageInfoProvider.clearCache();
       fileProcessor.clearCaches();
+      codeLensProvider.refresh();
+      importsTreeDataProvider.refresh();
+      statisticsTreeDataProvider.refresh();
       vscode.window.showInformationMessage(
         "NPM Import Validator cache cleared."
       );
@@ -149,7 +240,7 @@ export async function activate(context: vscode.ExtensionContext) {
   context.subscriptions.push(
     vscode.commands.registerCommand(
       "npm-import-validator.showPackageInfo",
-      async (packageName) => {
+      async (packageName?: string) => {
         await commandManager.showPackageInfo(packageName);
       }
     )
@@ -158,9 +249,112 @@ export async function activate(context: vscode.ExtensionContext) {
   context.subscriptions.push(
     vscode.commands.registerCommand(
       "npm-import-validator.openNpmPage",
-      (packageName: string) => {
-        vscode.env.openExternal(
-          vscode.Uri.parse(`https://www.npmjs.com/package/${packageName}`)
+      async (packageNameArg?: string | { importResult?: { importName?: string } }) => {
+        let packageName =
+          typeof packageNameArg === "string"
+            ? packageNameArg
+            : packageNameArg?.importResult?.importName;
+
+        if (!packageName) {
+          const resolved =
+            await commandManager.resolvePackageNameFromEditorOrPrompt(
+              "Select a package to open on npmjs.com"
+            );
+          packageName = resolved.packageName;
+        }
+
+        if (packageName) {
+          await vscode.env.openExternal(
+            vscode.Uri.parse(getNpmPackageUrl(packageName))
+          );
+        }
+      }
+    )
+  );
+
+  context.subscriptions.push(
+    vscode.commands.registerCommand(
+      "npm-import-validator.openSocketPage",
+      async (packageNameArg?: string | { importResult?: { importName?: string } }) => {
+        let packageName =
+          typeof packageNameArg === "string"
+            ? packageNameArg
+            : packageNameArg?.importResult?.importName;
+
+        if (!packageName) {
+          const resolved =
+            await commandManager.resolvePackageNameFromEditorOrPrompt(
+              "Select a package to inspect on Socket.dev"
+            );
+          packageName = resolved.packageName;
+        }
+
+        if (packageName) {
+          await vscode.env.openExternal(
+            vscode.Uri.parse(getSocketPackageUrl(packageName))
+          );
+        }
+      }
+    )
+  );
+
+  context.subscriptions.push(
+    vscode.commands.registerCommand(
+      "npm-import-validator.trustPackage",
+      async (
+        packageNameArg?: string | { importResult?: { importName?: string } },
+        documentUri?: vscode.Uri
+      ) => {
+        let packageName =
+          typeof packageNameArg === "string"
+            ? packageNameArg
+            : packageNameArg?.importResult?.importName;
+        if (!packageName) {
+          const resolved =
+            await commandManager.resolvePackageNameFromEditorOrPrompt(
+              "Select a package to trust in NPM Import Validator"
+            );
+          packageName = resolved.packageName;
+        }
+        if (!packageName) {
+          return;
+        }
+
+        const config = vscode.workspace.getConfiguration("npmImportValidator");
+        const existingTrusted = config.get<string[]>("trustedPackages") || [];
+        if (!existingTrusted.includes(packageName)) {
+          const updated = [...existingTrusted, packageName];
+          const target =
+            vscode.workspace.workspaceFolders &&
+            vscode.workspace.workspaceFolders.length > 0
+              ? vscode.ConfigurationTarget.Workspace
+              : vscode.ConfigurationTarget.Global;
+          await config.update("trustedPackages", updated, target);
+        }
+
+        validator.clearCaches();
+        fileProcessor.clearCaches();
+
+        if (documentUri) {
+          const targetDoc = vscode.workspace.textDocuments.find(
+            (d) => d.uri.toString() === documentUri.toString()
+          );
+          if (targetDoc && isValidFileType(targetDoc)) {
+            await validateAndRefreshDocument(targetDoc);
+          }
+        } else if (
+          vscode.window.activeTextEditor &&
+          isValidFileType(vscode.window.activeTextEditor.document)
+        ) {
+          await validateAndRefreshDocument(
+            vscode.window.activeTextEditor.document
+          );
+        }
+
+        settingsTreeDataProvider.refresh();
+        codeLensProvider.refresh();
+        vscode.window.showInformationMessage(
+          `Trusted '${packageName}' in NPM Import Validator.`
         );
       }
     )
@@ -170,12 +364,9 @@ export async function activate(context: vscode.ExtensionContext) {
     vscode.commands.registerCommand(
       "npm-import-validator.showAllImports",
       async () => {
-        // First, focus the view container
         await vscode.commands.executeCommand(
           "workbench.view.extension.npm-import-validator"
         );
-
-        // Refresh the tree data provider
         importsTreeDataProvider.refresh();
       }
     )
@@ -185,19 +376,29 @@ export async function activate(context: vscode.ExtensionContext) {
     vscode.commands.registerCommand(
       "npm-import-validator.showStats",
       async () => {
-        const stats = fileProcessor.getStats();
+        const stats = fileProcessor.getStats() as ExtendedStats;
+        const securityWarnings =
+          stats.securityWarnings ?? stats.suspiciousImports ?? 0;
+        const progressPercent = Math.min(
+          100,
+          Math.max(
+            0,
+            (stats.processedFiles / Math.max(stats.totalFiles, 1)) * 100
+          )
+        );
+
         const panel = vscode.window.createWebviewPanel(
           "npmImportStats",
           "NPM Import Validator Stats",
           vscode.ViewColumn.One,
-          { enableScripts: true }
+          { enableScripts: false }
         );
 
-        panel.webview.html = `
-        <!DOCTYPE html>
+        panel.webview.html = `<!DOCTYPE html>
         <html lang="en">
         <head>
           <meta charset="UTF-8">
+          <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline';">
           <meta name="viewport" content="width=device-width, initial-scale=1.0">
           <title>NPM Import Validator Stats</title>
           <style>
@@ -212,6 +413,9 @@ export async function activate(context: vscode.ExtensionContext) {
               border-radius: 5px;
               padding: 15px;
               margin-bottom: 15px;
+            }
+            .stat-card-alert {
+              border-left: 4px solid #f85149;
             }
             .stat-title {
               font-size: 14px;
@@ -237,9 +441,7 @@ export async function activate(context: vscode.ExtensionContext) {
             .progress-bar {
               height: 100%;
               background-color: var(--vscode-progressBar-background);
-              width: ${
-                (stats.processedFiles / Math.max(stats.totalFiles, 1)) * 100
-              }%;
+              width: ${progressPercent}%;
             }
             h1 {
               margin-bottom: 20px;
@@ -262,7 +464,7 @@ export async function activate(context: vscode.ExtensionContext) {
         </head>
         <body>
           <h1>NPM Import Validator Statistics</h1>
-          
+
           <div class="section">
             <div class="section-title">FILE STATISTICS</div>
             <div class="grid">
@@ -280,9 +482,9 @@ export async function activate(context: vscode.ExtensionContext) {
               </div>
             </div>
           </div>
-          
+
           <div class="section">
-            <div class="section-title">IMPORT STATISTICS</div>
+            <div class="section-title">IMPORT &amp; SECURITY STATISTICS</div>
             <div class="grid">
               <div class="stat-card">
                 <div class="stat-title">Total Imports</div>
@@ -296,6 +498,12 @@ export async function activate(context: vscode.ExtensionContext) {
                 <div class="stat-title">Invalid Imports</div>
                 <div class="stat-value">${stats.invalidImports}</div>
               </div>
+              <div class="stat-card ${
+                securityWarnings > 0 ? "stat-card-alert" : ""
+              }">
+                <div class="stat-title">Security Warnings</div>
+                <div class="stat-value">${securityWarnings}</div>
+              </div>
               <div class="stat-card">
                 <div class="stat-title">Project Imports</div>
                 <div class="stat-value">${stats.projectImports}</div>
@@ -306,7 +514,7 @@ export async function activate(context: vscode.ExtensionContext) {
               </div>
             </div>
           </div>
-          
+
           <div class="section">
             <div class="section-title">PROCESSING PROGRESS</div>
             <div class="stat-card">
@@ -320,8 +528,7 @@ export async function activate(context: vscode.ExtensionContext) {
             </div>
           </div>
         </body>
-        </html>
-      `;
+        </html>`;
       }
     )
   );
@@ -329,75 +536,95 @@ export async function activate(context: vscode.ExtensionContext) {
   // Register status bar item
   context.subscriptions.push(statusBarManager.getStatusBarItem());
 
-  // Register event listeners
-  if (
-    vscode.workspace
-      .getConfiguration("npmImportValidator")
-      .get("validateOnSave")
-  ) {
-    context.subscriptions.push(
-      vscode.workspace.onDidSaveTextDocument((document) => {
-        if (
-          isValidFileType(document) &&
-          fileProcessor.shouldProcessFile(document.uri.fsPath)
-        ) {
-          fileProcessor.processFile(document);
-          importsTreeDataProvider.refresh();
-          statisticsTreeDataProvider.refresh();
-        }
-      })
-    );
-  }
-
-  if (
-    vscode.workspace
-      .getConfiguration("npmImportValidator")
-      .get("validateOnOpen")
-  ) {
-    context.subscriptions.push(
-      vscode.workspace.onDidOpenTextDocument((document) => {
-        if (
-          isValidFileType(document) &&
-          fileProcessor.shouldProcessFile(document.uri.fsPath)
-        ) {
-          fileProcessor.processFile(document);
-          importsTreeDataProvider.refresh();
-          statisticsTreeDataProvider.refresh();
-        }
-      })
-    );
-  }
-
-  // Listen for active editor changes to update the tree view
+  // Event listeners: save, open, debounced text change, config change, close
   context.subscriptions.push(
+    vscode.workspace.onDidSaveTextDocument((document) => {
+      const validateOnSave = vscode.workspace
+        .getConfiguration("npmImportValidator")
+        .get<boolean>("validateOnSave", true);
+      if (validateOnSave && isValidFileType(document)) {
+        void validateAndRefreshDocument(document);
+      }
+    }),
+    vscode.workspace.onDidOpenTextDocument((document) => {
+      const validateOnOpen = vscode.workspace
+        .getConfiguration("npmImportValidator")
+        .get<boolean>("validateOnOpen", true);
+      if (validateOnOpen && isValidFileType(document)) {
+        void validateAndRefreshDocument(document);
+      }
+    }),
+    vscode.workspace.onDidChangeTextDocument((event) => {
+      const document = event.document;
+      if (event.contentChanges.length === 0 || !isValidFileType(document)) {
+        return;
+      }
+      const validateOnType = vscode.workspace
+        .getConfiguration("npmImportValidator")
+        .get<boolean>("validateOnType", true);
+      if (!validateOnType) {
+        return;
+      }
+
+      const key = document.uri.toString();
+      const existing = debounceTimers.get(key);
+      if (existing) {
+        clearTimeout(existing);
+      }
+      const timer = setTimeout(() => {
+        debounceTimers.delete(key);
+        void validateAndRefreshDocument(document);
+      }, 500);
+      debounceTimers.set(key, timer);
+    }),
+    vscode.workspace.onDidCloseTextDocument((document) => {
+      const key = document.uri.toString();
+      const existing = debounceTimers.get(key);
+      if (existing) {
+        clearTimeout(existing);
+        debounceTimers.delete(key);
+      }
+      diagnosticsManager.clearDiagnostics(document);
+    }),
+    vscode.workspace.onDidChangeConfiguration((event) => {
+      if (event.affectsConfiguration("npmImportValidator")) {
+        validator.clearCaches();
+        fileProcessor.clearCaches();
+        settingsTreeDataProvider.refresh();
+        codeLensProvider.refresh();
+
+        const editor = vscode.window.activeTextEditor;
+        if (editor && isValidFileType(editor.document)) {
+          void validateAndRefreshDocument(editor.document);
+        } else {
+          importsTreeDataProvider.refresh();
+          statisticsTreeDataProvider.refresh();
+        }
+      }
+    }),
     vscode.window.onDidChangeActiveTextEditor((editor) => {
-      if (
-        editor &&
-        isValidFileType(editor.document) &&
-        fileProcessor.shouldProcessFile(editor.document.uri.fsPath)
-      ) {
+      if (editor && isValidFileType(editor.document)) {
         importsTreeDataProvider.refresh();
         statisticsTreeDataProvider.refresh();
       }
     })
   );
 
-  // Validate the current file if one is open
-  if (vscode.window.activeTextEditor) {
-    const document = vscode.window.activeTextEditor.document;
-    if (
-      isValidFileType(document) &&
-      fileProcessor.shouldProcessFile(document.uri.fsPath)
-    ) {
-      fileProcessor.processFile(document);
-      importsTreeDataProvider.refresh();
-      statisticsTreeDataProvider.refresh();
-    }
+  // Validate the current file if one is open on activation
+  if (
+    vscode.window.activeTextEditor &&
+    isValidFileType(vscode.window.activeTextEditor.document)
+  ) {
+    void validateAndRefreshDocument(vscode.window.activeTextEditor.document);
   }
 
   // Register disposable for cleanup
   context.subscriptions.push({
     dispose: () => {
+      for (const timer of debounceTimers.values()) {
+        clearTimeout(timer);
+      }
+      debounceTimers.clear();
       if (packageInfoProvider.dispose) {
         packageInfoProvider.dispose();
       }
@@ -405,17 +632,27 @@ export async function activate(context: vscode.ExtensionContext) {
   });
 }
 
-// Check if the document is a JavaScript or TypeScript file
-function isValidFileType(document: vscode.TextDocument): boolean {
-  return [
-    "javascript",
-    "javascriptreact",
-    "typescript",
-    "typescriptreact",
-  ].includes(document.languageId);
+function isPackageJsonDocument(document: vscode.TextDocument): boolean {
+  return (
+    document.languageId === "json" &&
+    path.basename(document.uri.fsPath) === "package.json"
+  );
 }
 
-// Extension deactivation
-export function deactivate() {
+function isValidFileType(document: vscode.TextDocument): boolean {
+  if (
+    [
+      "javascript",
+      "javascriptreact",
+      "typescript",
+      "typescriptreact",
+    ].includes(document.languageId)
+  ) {
+    return true;
+  }
+  return isPackageJsonDocument(document);
+}
+
+export function deactivate(): void {
   console.log("NPM Import Validator is now deactivated");
 }

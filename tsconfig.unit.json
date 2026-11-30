@@ -1,0 +1,18 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "outDir": "out-unit",
+    "rootDir": "src",
+    "sourceMap": false,
+    "types": ["node", "mocha"]
+  },
+  "include": [
+    "src/popularPackages.ts",
+    "src/securityAnalyzer.ts",
+    "src/security/**/*.ts",
+    "src/importParser.ts",
+    "src/osvClient.ts",
+    "src/test/*.test.ts"
+  ],
+  "exclude": ["node_modules", "out", "out-unit", "dist"]
+}

@@ -4,7 +4,10 @@ export class StatusBarManager {
   private statusBarItem: vscode.StatusBarItem;
 
   constructor() {
-    this.statusBarItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100);
+    this.statusBarItem = vscode.window.createStatusBarItem(
+      vscode.StatusBarAlignment.Right,
+      100
+    );
     this.statusBarItem.command = "npm-import-validator.validateImports";
     this.statusBarItem.show();
     this.setIdle();
@@ -27,27 +30,65 @@ export class StatusBarManager {
   // Set status to valid
   setValid(): void {
     this.statusBarItem.text = "$(check) NPM Imports Valid";
-    this.statusBarItem.tooltip = "All NPM Imports exist on registry";
+    this.statusBarItem.tooltip =
+      "All NPM Imports exist on registry with no security warnings";
     this.statusBarItem.backgroundColor = undefined;
   }
 
   // Set status to invalid imports
   setInvalidImports(count: number): void {
-    this.statusBarItem.text = `$(alert) ${count} Invalid NPM Import${count === 1 ? "" : "s"}`;
-    this.statusBarItem.tooltip = `${count} Import${count === 1 ? "" : "s"} not found on npm registry. Click to validate again.`;
-    this.statusBarItem.backgroundColor = new vscode.ThemeColor("statusBarItem.warningBackground");
+    this.statusBarItem.text = `$(alert) ${count} Invalid NPM Import${
+      count === 1 ? "" : "s"
+    }`;
+    this.statusBarItem.tooltip = `${count} Import${
+      count === 1 ? "" : "s"
+    } not found on npm registry. Click to validate again.`;
+    this.statusBarItem.backgroundColor = new vscode.ThemeColor(
+      "statusBarItem.warningBackground"
+    );
+  }
+
+  // Set status when security findings exist
+  setSuspiciousImports(suspiciousCount: number, invalidCount = 0): void {
+    const suffix = suspiciousCount === 1 ? "" : "s";
+    this.statusBarItem.text = `$(shield) ${suspiciousCount} Suspicious Import${suffix}`;
+    const invalidNote =
+      invalidCount > 0
+        ? ` (${invalidCount} missing from npm registry)`
+        : "";
+    this.statusBarItem.tooltip = `${suspiciousCount} suspicious npm import${suffix} flagged for supply-chain risk${invalidNote}. Click to re-validate.`;
+    this.statusBarItem.backgroundColor = new vscode.ThemeColor(
+      "statusBarItem.errorBackground"
+    );
+  }
+
+  // Combined summary helper for FileProcessor / Extension
+  setValidationSummary(invalidCount: number, suspiciousCount = 0): void {
+    if (suspiciousCount > 0) {
+      this.setSuspiciousImports(suspiciousCount, invalidCount);
+    } else if (invalidCount > 0) {
+      this.setInvalidImports(invalidCount);
+    } else {
+      this.setValid();
+    }
   }
 
   // Set status to error
   setError(): void {
     this.statusBarItem.text = "$(error) NPM Import Error";
-    this.statusBarItem.tooltip = "Error validating NPM Imports. Click to try again.";
-    this.statusBarItem.backgroundColor = new vscode.ThemeColor("statusBarItem.errorBackground");
+    this.statusBarItem.tooltip =
+      "Error validating NPM Imports. Click to try again.";
+    this.statusBarItem.backgroundColor = new vscode.ThemeColor(
+      "statusBarItem.errorBackground"
+    );
   }
 
   // Set status to processing workspace
   setProcessingWorkspace(processed: number, total: number): void {
-    const percent = Math.min(100, Math.round((processed / Math.max(total, 1)) * 100));
+    const percent = Math.min(
+      100,
+      Math.round((processed / Math.max(total, 1)) * 100)
+    );
     this.statusBarItem.text = `$(sync~spin) Processing: ${percent}%`;
     this.statusBarItem.tooltip = `Processing ${processed} of ${total} files`;
     this.statusBarItem.backgroundColor = undefined;

@@ -1,16 +1,45 @@
 import * as vscode from "vscode";
-import { parseModule } from "esprima";
+import * as path from "path";
 import type { PackageInfoProvider } from "./packageInfoProvider";
+import {
+  parseImports,
+  parsePackageJsonDependencies,
+  type ParsedImport,
+  type ParsedImportType,
+  type TextLocation,
+} from "./importParser";
+import type { SecurityAnalysisResult } from "./securityAnalyzer";
+import {
+  analyzeImportSecurityDetailed,
+  isValidNpmPackageName,
+  type SecurityFinding,
+  type TrustMetadataInput,
+} from "./security";
+import type { OsvAdvisory } from "./osvClient";
 
-// Add a new property to the ImportResult interface to track framework imports
+export type ImportType = ParsedImportType | "export-from";
+
 export interface ImportResult {
+  /** Package name (`lodash` for `lodash/debounce`, `@babel/core` for `@babel/core/lib/x`). */
   importName: string;
+  /** Specifier exactly as written in source (or the dependency key in package.json). */
+  rawSpecifier?: string;
+  /** Whole statement / dependency entry. */
   range: vscode.Range;
+  /** Text of the specifier only, without quotes. Used for precise diagnostics and quick fixes. */
+  specifierRange?: vscode.Range;
   existsOnNpm: boolean;
   packageInfo: PackageInfo | null;
-  importType: "import" | "require";
-  isFramework: boolean; // New property to identify framework packages
-  isInProject: boolean; // New property to identify if the package is in the project
+  importType: ImportType;
+  isFramework: boolean;
+  isInProject: boolean;
+  /** Node/Bun/Deno/Cloudflare runtime module (`fs`, `node:path`, ...). Never queried against npm. */
+  isBuiltin?: boolean;
+  isTypeOnly?: boolean;
+  /** Raw security analysis (`./securityAnalyzer` shape). */
+  security?: SecurityAnalysisResult;
+  /** UI-facing security findings (`./security` shape), including OSV advisories. */
+  securityFindings?: SecurityFinding[];
 }
 
 export interface PackageInfo {
@@ -22,460 +51,317 @@ export interface PackageInfo {
   license: string;
   author: string;
   keywords: string[];
+  /** Downloads over the last month. */
   downloads: number;
-  isInProject?: boolean; // Optional property to indicate if the package is in the project
+  isInProject?: boolean;
+  /** `project` = synthesized from package.json because the registry was unreachable. */
+  source?: "registry" | "project";
+  createdAt?: string;
+  modifiedAt?: string;
+  deprecated?: string;
+  hasInstallScripts?: boolean;
+  maintainersCount?: number;
+  hasRepository?: boolean;
+  advisories?: OsvAdvisory[];
 }
 
-interface ImportCache {
+interface DocumentCacheEntry {
+  version: number;
   results: ImportResult[];
   timestamp: number;
 }
 
+interface PackageResolution {
+  existsOnNpm: boolean;
+  packageInfo: PackageInfo | null;
+  isInProject: boolean;
+}
+
+/** Bare-module prefixes historically treated as project-relative (baseUrl-style imports). */
+const LEGACY_LOCAL_PREFIXES = [
+  "~",
+  "src/",
+  "components/",
+  "pages/",
+  "utils/",
+  "hooks/",
+  "lib/",
+  "assets/",
+  "styles/",
+  "config/",
+  "constants/",
+];
+
+const FRAMEWORK_PREFIXES = [
+  "react-",
+  "angular",
+  "@angular/",
+  "next",
+  "vue",
+  "@vue/",
+  "nuxt",
+  "svelte",
+  "@mui/",
+  "@material-ui/",
+];
+
+const PACKAGE_LOOKUP_TIMEOUT_MS = 15000;
+
+export const JS_TS_FILE_GLOB = "**/*.{js,jsx,ts,tsx,mjs,cjs,mts,cts}";
+
+export function isPackageJsonDocument(document: vscode.TextDocument): boolean {
+  return path.basename(document.uri.fsPath).toLowerCase() === "package.json";
+}
+
+function toRange(location: TextLocation): vscode.Range {
+  return new vscode.Range(
+    location.start.line,
+    location.start.character,
+    location.end.line,
+    location.end.character
+  );
+}
+
+function matchesPattern(packageName: string, patterns: readonly string[]): boolean {
+  for (const pattern of patterns) {
+    if (pattern === packageName) {
+      return true;
+    }
+    if (pattern.includes("*")) {
+      const regex = new RegExp(
+        `^${pattern.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*")}$`
+      );
+      if (regex.test(packageName)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 export class ImportValidator {
-  private documentImportsCache: Map<string, ImportCache> = new Map();
-  private importExistenceCache: Map<
-    string,
-    { exists: boolean; timestamp: number; isInProject: boolean }
-  > = new Map();
-  private circularDependencyDetector: Set<string> = new Set();
-  private processingTimeout = 10000; // 10 seconds timeout for processing a file
+  private documentImportsCache: Map<string, DocumentCacheEntry> = new Map();
+  private inFlightValidations: Map<string, { version: number; promise: Promise<ImportResult[]> }> =
+    new Map();
+  private packageResolutionCache: Map<string, { resolution: PackageResolution; timestamp: number }> =
+    new Map();
 
   constructor(private packageInfoProvider: PackageInfoProvider) {}
 
-  // Modify the validateDocument method to identify framework imports instead of skipping them
-  async validateDocument(
-    document: vscode.TextDocument
-  ): Promise<ImportResult[]> {
+  /**
+   * Validates every external import (or package.json dependency) in `document`.
+   * Results are cached per document *version*, so edits always re-validate while
+   * repeated calls from hovers, code lenses and tree views stay cheap.
+   */
+  async validateDocument(document: vscode.TextDocument): Promise<ImportResult[]> {
     const documentUri = document.uri.toString();
+    const version = document.version;
     const config = vscode.workspace.getConfiguration("npmImportValidator");
-    const cacheTimeout = config.get<number>("cacheTimeout") || 86400; // Default 24 hours
-    const now = Date.now();
+    const cacheTimeout = (config.get<number>("cacheTimeout") || 86400) * 1000;
 
-    // Check cache first
-    if (this.documentImportsCache.has(documentUri)) {
-      const cache = this.documentImportsCache.get(documentUri);
-      if (cache && now - cache.timestamp < cacheTimeout * 1000) {
-        return cache.results;
-      }
+    const cached = this.documentImportsCache.get(documentUri);
+    if (cached && cached.version === version && Date.now() - cached.timestamp < cacheTimeout) {
+      return cached.results;
     }
 
-    // Extract imports from the document
-    const imports = this.extractImportsFromDocument(document);
-
-    // Validate each import with timeout protection
-    const results: ImportResult[] = [];
-    for (const importInfo of imports) {
-      const { importName, range, importType } = importInfo;
-
-      // Skip relative imports and local imports
-      if (this.isLocalImport(importName)) {
-        continue;
-      }
-
-      // Get ignored packages
-      const ignoredPackages = config.get<string[]>("ignoredPackages") || [];
-
-      // Check if it's a framework package
-      const isFramework = this.isFrameworkPackage(importName, ignoredPackages);
-
-      // Check if package is in project
-      const isInProject =
-        this.packageInfoProvider.isPackageInProject(importName);
-
-      // Check import existence cache
-      let existsOnNpm = false;
-      let packageInfo = null;
-
-      if (this.importExistenceCache.has(importName)) {
-        const cache = this.importExistenceCache.get(importName);
-        if (!cache) {
-          continue;
-        }
-        if (now - cache.timestamp < cacheTimeout * 1000) {
-          existsOnNpm = cache.exists;
-          if (existsOnNpm || cache.isInProject) {
-            packageInfo = await this.packageInfoProvider.getPackageInfo(
-              importName
-            );
-          }
-        }
-      }
-
-      if (!this.importExistenceCache.has(importName)) {
-        try {
-          // If the package is in the project, we can assume it exists
-          if (isInProject) {
-            existsOnNpm = true;
-            packageInfo = await this.packageInfoProvider.getPackageInfo(
-              importName
-            );
-          } else {
-            // Set timeout for package info retrieval
-            const timeoutPromise = new Promise<null>((_, reject) => {
-              setTimeout(
-                () =>
-                  reject(
-                    new Error(`Timeout getting package info for ${importName}`)
-                  ),
-                this.processingTimeout
-              );
-            });
-
-            // Get package info with timeout
-            packageInfo = await Promise.race([
-              this.packageInfoProvider.getPackageInfo(importName),
-              timeoutPromise,
-            ]);
-            existsOnNpm = packageInfo !== null;
-          }
-
-          // Cache the result
-          this.importExistenceCache.set(importName, {
-            exists: existsOnNpm,
-            timestamp: now,
-            isInProject,
-          });
-        } catch (error) {
-          console.error(`Error validating import ${importName}:`, error);
-          // Assume it doesn't exist if there's an error
-          existsOnNpm = false;
-          this.importExistenceCache.set(importName, {
-            exists: false,
-            timestamp: now,
-            isInProject,
-          });
-        }
-      }
-
-      results.push({
-        importName,
-        range,
-        existsOnNpm,
-        packageInfo,
-        importType,
-        isFramework,
-        isInProject,
-      });
+    const pending = this.inFlightValidations.get(documentUri);
+    if (pending && pending.version === version) {
+      return pending.promise;
     }
 
-    // Cache the results
-    this.documentImportsCache.set(documentUri, { results, timestamp: now });
-
-    return results;
+    const promise = this.doValidateDocument(document).then((results) => {
+      this.documentImportsCache.set(documentUri, { version, results, timestamp: Date.now() });
+      return results;
+    });
+    this.inFlightValidations.set(documentUri, { version, promise });
+    try {
+      return await promise;
+    } finally {
+      if (this.inFlightValidations.get(documentUri)?.promise === promise) {
+        this.inFlightValidations.delete(documentUri);
+      }
+    }
   }
 
-  // Add a new method to check if a package is a framework package
-  private isFrameworkPackage(
-    packageName: string,
-    ignoredPackages: string[]
-  ): boolean {
-    // Check exact matches
-    if (ignoredPackages.includes(packageName)) {
-      return true;
-    }
+  private async doValidateDocument(document: vscode.TextDocument): Promise<ImportResult[]> {
+    await this.packageInfoProvider.ensureProjectPackagesLoaded();
 
-    // Check wildcard patterns
-    for (const pattern of ignoredPackages) {
-      if (pattern.includes("*")) {
-        const regexPattern = pattern.replace(/\./g, "\\.").replace(/\*/g, ".*");
-        if (new RegExp(`^${regexPattern}$`).test(packageName)) {
-          return true;
-        }
-      }
-    }
-
-    // Common framework prefixes
-    const frameworkPrefixes = [
-      "react-",
-      "angular",
-      "@angular/",
-      "next",
-      "vue",
-      "@vue/",
-      "nuxt",
-      "svelte",
-      "@mui/",
-      "@material-ui/",
-    ];
-
-    return frameworkPrefixes.some((prefix) => packageName.startsWith(prefix));
-  }
-
-  // Check if a package should be ignored based on configuration
-  private shouldIgnorePackage(
-    packageName: string,
-    ignoredPackages: string[]
-  ): boolean {
-    // Check exact matches
-    if (ignoredPackages.includes(packageName)) {
-      return true;
-    }
-
-    // Check wildcard patterns
-    for (const pattern of ignoredPackages) {
-      if (pattern.includes("*")) {
-        const regexPattern = pattern.replace(/\./g, "\\.").replace(/\*/g, ".*");
-
-        if (new RegExp(`^${regexPattern}$`).test(packageName)) {
-          return true;
-        }
-      }
-    }
-
-    return false;
-  }
-
-  // Check if an import is a local/relative import
-  private isLocalImport(importPath: string): boolean {
-    // Get configuration
     const config = vscode.workspace.getConfiguration("npmImportValidator");
-    const customAliases = config.get<string[]>("pathAliases") || [];
-
-    // Check for relative imports
-    if (importPath.startsWith(".") || importPath.startsWith("/")) {
-      return true;
-    }
-
-    // Check for common path aliases
-    if (importPath.match(/^@[a-zA-Z0-9_-]+/)) {
-      // Skip checking scoped packages like @babel/core
-      if (
-        importPath.includes("/") &&
-        !customAliases.some((alias) => importPath.startsWith(alias))
-      ) {
-        return false;
-      }
-      return true;
-    }
-
-    // Check for other common aliases and custom aliases
-    const commonAliases = [
-      "~",
-      "src/",
-      "components/",
-      "pages/",
-      "utils/",
-      "hooks/",
-      "lib/",
-      "assets/",
-      "styles/",
-      "config/",
-      "constants/",
-    ];
-
-    const allAliases = [...commonAliases, ...customAliases];
-
-    return allAliases.some((alias) => importPath.startsWith(alias));
-  }
-
-  // Extract imports from a document
-  private extractImportsFromDocument(document: vscode.TextDocument): {
-    importName: string;
-    range: vscode.Range;
-    importType: "import" | "require";
-  }[] {
     const text = document.getText();
-    const imports: {
-      importName: string;
-      range: vscode.Range;
-      importType: "import" | "require";
-    }[] = [];
+    const parsed = isPackageJsonDocument(document)
+      ? parsePackageJsonDependencies(text)
+      : parseImports(text, { pathAliases: this.getPathAliases(config) });
 
-    try {
-      // Extract ES6 imports
-      this.extractES6Imports(text, document, imports);
-
-      // Extract CommonJS requires
-      this.extractCommonJSRequires(text, document, imports);
-    } catch (error) {
-      console.error("Error parsing document:", error);
+    if (parsed.length === 0) {
+      return [];
     }
 
-    return imports;
+    // Resolve each unique external package once, in parallel.
+    const uniqueNames = Array.from(
+      new Set(parsed.filter((p) => !p.isBuiltin).map((p) => p.packageName))
+    );
+    const resolutions = new Map<string, PackageResolution>();
+    await Promise.all(
+      uniqueNames.map(async (name) => {
+        resolutions.set(name, await this.resolvePackage(name, config));
+      })
+    );
+
+    const ignoredPackages = config.get<string[]>("ignoredPackages") || [];
+    const securityOptions = this.getSecurityOptions(config);
+    const securityByPackage = new Map<string, Pick<ImportResult, "security" | "securityFindings">>();
+
+    return parsed.map((entry) => {
+      if (entry.isBuiltin) {
+        return this.toResult(entry, {
+          existsOnNpm: true,
+          packageInfo: null,
+          isInProject: false,
+          isFramework: false,
+        });
+      }
+
+      const resolution = resolutions.get(entry.packageName) ?? {
+        existsOnNpm: false,
+        packageInfo: null,
+        isInProject: false,
+      };
+
+      let security = securityByPackage.get(entry.packageName);
+      if (!security) {
+        security = this.analyzeSecurity(entry.packageName, resolution, securityOptions);
+        securityByPackage.set(entry.packageName, security);
+      }
+
+      return this.toResult(entry, {
+        ...resolution,
+        isFramework: this.isFrameworkPackage(entry.packageName, ignoredPackages),
+        ...security,
+      });
+    });
   }
 
-  // Extract ES6 imports using esprima
-  private extractES6Imports(
-    text: string,
-    document: vscode.TextDocument,
-    imports: {
-      importName: string;
-      range: vscode.Range;
-      importType: "import" | "require";
-    }[]
-  ): void {
-    try {
-      // Try to parse with different options if the default fails
-      let ast;
+  private toResult(
+    entry: ParsedImport,
+    fields: Omit<ImportResult, "importName" | "rawSpecifier" | "range" | "specifierRange" | "importType">
+  ): ImportResult {
+    return {
+      importName: entry.packageName,
+      rawSpecifier: entry.rawSpecifier,
+      range: toRange(entry.statementLocation),
+      specifierRange: toRange(entry.specifierLocation),
+      importType: entry.importType,
+      isBuiltin: entry.isBuiltin,
+      isTypeOnly: entry.isTypeOnly,
+      ...fields,
+    };
+  }
+
+  private async resolvePackage(
+    packageName: string,
+    config: vscode.WorkspaceConfiguration
+  ): Promise<PackageResolution> {
+    const isInProject = this.packageInfoProvider.isPackageInProject(packageName);
+    const cacheTimeout = (config.get<number>("cacheTimeout") || 86400) * 1000;
+    const cached = this.packageResolutionCache.get(packageName);
+    if (cached && cached.resolution.isInProject === isInProject && Date.now() - cached.timestamp < cacheTimeout) {
+      return cached.resolution;
+    }
+
+    let packageInfo: PackageInfo | null = null;
+    // Names that can never be published (homographs, spaces, ...) are not looked up.
+    // Lowercased so legacy mixed-case names such as `JSONStream` are still queried.
+    if (isValidNpmPackageName(packageName.toLowerCase())) {
       try {
-        ast = parseModule(text, { jsx: true, tolerant: true, loc: true });
-      } catch (parseError) {
-        // If JSX parsing fails, try without JSX
-        console.log("JSX parsing failed, trying without JSX support");
-        ast = parseModule(text, { tolerant: true, loc: true });
+        packageInfo = await Promise.race([
+          this.packageInfoProvider.getPackageInfo(packageName),
+          new Promise<null>((_, reject) =>
+            setTimeout(
+              () => reject(new Error(`Timeout getting package info for ${packageName}`)),
+              PACKAGE_LOOKUP_TIMEOUT_MS
+            )
+          ),
+        ]);
+      } catch (error) {
+        console.error(`Error validating import ${packageName}:`, error);
       }
+    }
 
-      for (const node of ast.body) {
-        if (
-          node.type === "ImportDeclaration" &&
-          node.source &&
-          node.source.value &&
-          node.loc
-        ) {
-          const importPath = node.source.value as string;
+    const resolution: PackageResolution = {
+      existsOnNpm: packageInfo !== null || isInProject,
+      packageInfo,
+      isInProject,
+    };
+    this.packageResolutionCache.set(packageName, { resolution, timestamp: Date.now() });
+    return resolution;
+  }
 
-          // Skip relative imports
-          if (this.isLocalImport(importPath)) {
-            continue;
+  private analyzeSecurity(
+    packageName: string,
+    resolution: PackageResolution,
+    options: ReturnType<ImportValidator["getSecurityOptions"]>
+  ): Pick<ImportResult, "security" | "securityFindings"> {
+    if (!options.enableSecurityChecks) {
+      return {};
+    }
+    const info = resolution.packageInfo;
+    // Only describe registry trust when the registry actually answered; a package that
+    // is only declared in package.json (offline) must not look "new" or "unpopular".
+    const metadata: TrustMetadataInput = {
+      existsOnNpm: resolution.existsOnNpm,
+      isInProject: resolution.isInProject,
+      ...(info && info.source !== "project"
+        ? {
+            downloads: info.downloads,
+            createdAt: info.createdAt,
+            modifiedAt: info.modifiedAt,
+            deprecated: info.deprecated,
+            hasInstallScripts: info.hasInstallScripts,
+            maintainersCount: info.maintainersCount,
+            hasRepository: info.hasRepository,
+            advisories: info.advisories,
           }
+        : {}),
+    };
 
-          // Handle scoped packages and submodules
-          const packageName = this.extractPackageName(importPath);
-
-          // Create a range for the import statement
-          const startPosition = new vscode.Position(
-            node.loc.start.line - 1,
-            node.loc.start.column
-          );
-          const endPosition = new vscode.Position(
-            node.loc.end.line - 1,
-            node.loc.end.column
-          );
-          const range = new vscode.Range(startPosition, endPosition);
-
-          imports.push({
-            importName: packageName,
-            range,
-            importType: "import",
-          });
-        }
-      }
-    } catch (error) {
-      console.error(
-        `Error parsing ES6 imports in file: ${document.uri.fsPath}`
-      );
-      console.error(
-        `Error details: ${
-          error instanceof Error ? error.message : String(error)
-        }`
-      );
-      console.error(`Document content sample: ${text.substring(0, 200)}...`);
-
-      // Try a more tolerant approach if esprima fails
-      try {
-        // Simple regex-based fallback for import statements
-        const importRegex =
-          /import\s+(?:(?:\{[^}]*\}|\*\s+as\s+\w+|\w+)(?:\s*,\s*(?:\{[^}]*\}|\*\s+as\s+\w+|\w+))*\s+from\s+)?['"]([^'"]+)['"]/g;
-        let match;
-        while ((match = importRegex.exec(text)) !== null) {
-          const importPath = match[1];
-
-          // Skip relative imports
-          if (this.isLocalImport(importPath)) {
-            continue;
-          }
-
-          // Handle scoped packages and submodules
-          const packageName = this.extractPackageName(importPath);
-
-          // Create a range for the import statement
-          const startPos = document.positionAt(match.index);
-          const endPos = document.positionAt(match.index + match[0].length);
-          const range = new vscode.Range(startPos, endPos);
-
-          imports.push({
-            importName: packageName,
-            range,
-            importType: "import",
-          });
-        }
-      } catch (fallbackError) {
-        console.error("Fallback import parsing also failed:", fallbackError);
-      }
-    }
+    const { result, findings } = analyzeImportSecurityDetailed(packageName, metadata, {
+      ...options,
+      projectPackages: this.packageInfoProvider.getProjectPackages(),
+    });
+    return {
+      security: result,
+      securityFindings: findings.length > 0 ? findings : undefined,
+    };
   }
 
-  // Extract CommonJS require statements using regex
-  private extractCommonJSRequires(
-    text: string,
-    document: vscode.TextDocument,
-    imports: {
-      importName: string;
-      range: vscode.Range;
-      importType: "import" | "require";
-    }[]
-  ): void {
-    try {
-      // Match require statements like: const foo = require('package-name')
-      const requireRegex =
-        /(?:const|let|var)\s+(?:\w+|\{\s*[^}]+\s*\})\s*=\s*require\s*$$\s*['"]([^'"]+)['"]\s*$$/g;
-
-      // Match dynamic requires like: require('package-name')
-      const dynamicRequireRegex =
-        /(?<![\w$])require\s*$$\s*['"]([^'"]+)['"]\s*$$/g;
-
-      let match: RegExpExecArray | null;
-      const text2 = text;
-
-      // Process standard requires
-      while ((match = requireRegex.exec(text2)) !== null) {
-        const importPath = match[1];
-
-        // Skip relative imports
-        if (this.isLocalImport(importPath)) {
-          continue;
-        }
-
-        // Handle scoped packages and submodules
-        const packageName = this.extractPackageName(importPath);
-
-        // Create a range for the require statement
-        const startPos = document.positionAt(match.index);
-        const endPos = document.positionAt(match.index + match[0].length);
-        const range = new vscode.Range(startPos, endPos);
-
-        imports.push({ importName: packageName, range, importType: "require" });
-      }
-
-      // Process dynamic requires
-      while ((match = dynamicRequireRegex.exec(text2)) !== null) {
-        const importPath = match[1];
-
-        // Skip relative imports
-        if (this.isLocalImport(importPath)) {
-          continue;
-        }
-
-        // Handle scoped packages and submodules
-        const packageName = this.extractPackageName(importPath);
-
-        // Create a range for the require statement
-        const startPos = document.positionAt(match.index);
-        const endPos = document.positionAt(match.index + match[0].length);
-        const range = new vscode.Range(startPos, endPos);
-
-        imports.push({ importName: packageName, range, importType: "require" });
-      }
-    } catch (error) {
-      console.error("Error extracting CommonJS requires:", error);
-    }
+  private getSecurityOptions(config: vscode.WorkspaceConfiguration) {
+    return {
+      enableSecurityChecks: config.get<boolean>("enableSecurityChecks", true),
+      enableHomographDetection: config.get<boolean>("enableHomographDetection", true),
+      enableTyposquatDetection: config.get<boolean>("enableTyposquatDetection", true),
+      enableTrustAnalysis: config.get<boolean>("enableTrustAnalysis", true),
+      trustedPackages: config.get<string[]>("trustedPackages") || [],
+      newPackageAgeThresholdDays: config.get<number>("newPackageAgeThresholdDays", 30),
+      minDownloadsThreshold: config.get<number>("minDownloadsThreshold", 100),
+    };
   }
 
-  // Extract the main package name from an import path
-  private extractPackageName(importPath: string): string {
-    if (importPath.startsWith("@") && !importPath.startsWith("@/")) {
-      // For scoped packages like @babel/core
-      const parts = importPath.split("/");
-      if (parts.length >= 2) {
-        return `${parts[0]}/${parts[1]}`;
-      }
-    }
-
-    // For regular packages, extract the main package name
-    return importPath.split("/")[0];
+  private getPathAliases(config: vscode.WorkspaceConfiguration): string[] {
+    return [
+      ...LEGACY_LOCAL_PREFIXES,
+      ...this.packageInfoProvider.getPathAliases(),
+      ...(config.get<string[]>("pathAliases") || []),
+    ];
   }
 
-  // Get all imports in the workspace
+  private isFrameworkPackage(packageName: string, ignoredPackages: string[]): boolean {
+    return (
+      matchesPattern(packageName, ignoredPackages) ||
+      FRAMEWORK_PREFIXES.some((prefix) => packageName.startsWith(prefix))
+    );
+  }
+
+  /** Validates every JS/TS file in the workspace (bounded by `maxFilesToProcess`). */
   async getAllImportsInWorkspace(): Promise<Map<string, ImportResult[]>> {
     const workspaceFolders = vscode.workspace.workspaceFolders;
     if (!workspaceFolders) {
@@ -487,50 +373,36 @@ export class ImportValidator {
     const maxFiles = config.get<number>("maxFilesToProcess") || 1000;
     let processedCount = 0;
 
-    // Clear circular dependency detector
-    this.circularDependencyDetector.clear();
-
     for (const folder of workspaceFolders) {
-      const jsFiles = await vscode.workspace.findFiles(
-        new vscode.RelativePattern(folder, "**/*.{js,jsx,ts,tsx}"),
-        "**/node_modules/**"
+      if (processedCount >= maxFiles) {
+        break;
+      }
+      const files = await vscode.workspace.findFiles(
+        new vscode.RelativePattern(folder, JS_TS_FILE_GLOB),
+        "**/node_modules/**",
+        maxFiles - processedCount
       );
 
-      // Limit the number of files to process
-      const filesToProcess = jsFiles.slice(0, maxFiles - processedCount);
-
-      for (const file of filesToProcess) {
-        if (processedCount >= maxFiles) {
-          console.log(
-            `Reached maximum file limit (${maxFiles}). Stopping import collection.`
-          );
-          break;
-        }
-
+      for (const file of files) {
         try {
           const document = await vscode.workspace.openTextDocument(file);
           const results = await this.validateDocument(document);
           if (results.length > 0) {
             allImports.set(file.fsPath, results);
           }
-          processedCount++;
         } catch (error) {
           console.error(`Error processing file ${file.fsPath}:`, error);
         }
-      }
-
-      if (processedCount >= maxFiles) {
-        break;
+        processedCount++;
       }
     }
 
     return allImports;
   }
 
-  // Clear caches
   clearCaches(): void {
     this.documentImportsCache.clear();
-    this.importExistenceCache.clear();
-    this.circularDependencyDetector.clear();
+    this.inFlightValidations.clear();
+    this.packageResolutionCache.clear();
   }
 }

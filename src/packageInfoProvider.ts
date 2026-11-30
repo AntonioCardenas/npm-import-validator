@@ -1,364 +1,448 @@
 import * as vscode from "vscode";
-import fetch from "node-fetch";
-import type { PackageInfo } from "./importValidator";
 import * as fs from "fs";
+import * as path from "path";
+import type { PackageInfo } from "./importValidator";
+import { extractTsConfigPathAliases } from "./importParser";
+import { OsvClient } from "./osvClient";
 
-interface NpmPackageData {
-  name: string;
-  version: string;
-  description: string;
+/** Version manifest as returned by `https://registry.npmjs.org/<pkg>/latest`. */
+interface NpmVersionManifest {
+  name?: string;
+  version?: string;
+  description?: string;
   homepage?: string;
-  repository?: {
-    url?: string;
-  };
-  license?: string;
+  repository?: string | { url?: string };
+  license?: string | { type?: string };
   author?: string | { name?: string };
   keywords?: string[];
-  distTags?: {
-    latest: string;
-  };
+  deprecated?: string;
+  scripts?: Record<string, string>;
+  maintainers?: unknown[];
+}
+
+/** Subset of the full packument (`https://registry.npmjs.org/<pkg>`). */
+interface NpmPackument {
+  name?: string;
+  "dist-tags"?: { latest?: string };
+  time?: { created?: string; modified?: string };
+  versions?: Record<string, NpmVersionManifest>;
+  maintainers?: unknown[];
 }
 
 interface NpmDownloadsData {
-  downloads: number;
+  downloads?: number;
 }
 
-interface ProjectPackage {
+interface ProjectPackageJson {
+  name?: string;
   dependencies?: Record<string, string>;
   devDependencies?: Record<string, string>;
   peerDependencies?: Record<string, string>;
   optionalDependencies?: Record<string, string>;
 }
 
+interface CacheEntry {
+  info: PackageInfo | null;
+  timestamp: number;
+}
+
+const REGISTRY_URL = "https://registry.npmjs.org";
+const DOWNLOADS_URL = "https://api.npmjs.org/downloads/point/last-month";
+const USER_AGENT = "npm-import-validator-vscode-extension";
+const REQUEST_TIMEOUT_MS = 10000;
+/** Bumped whenever PackageInfo's shape changes so stale persisted entries are dropped. */
+const CACHE_STORAGE_KEY = "npmPackageInfoCache.v2";
+const LEGACY_CACHE_STORAGE_KEY = "npmPackageInfoCache";
+/** Transient failures (offline, timeouts) are only remembered briefly. */
+const FAILURE_CACHE_MS = 5 * 60 * 1000;
+/**
+ * Creation dates only matter for slopsquat checks on little-used packages, and the full
+ * packument can be several MB for popular ones, so it is fetched only below this.
+ */
+const PACKUMENT_FETCH_MAX_DOWNLOADS = 50_000;
+
+/** `@scope/name` -> `@scope%2Fname`, `name` -> `name` (registry document URLs). */
+export function encodeRegistryPackageName(packageName: string): string {
+  return encodeURIComponent(packageName).replace(/^%40/, "@");
+}
+
+/** `@scope/name` -> `@scope/name` with each segment URL-encoded (downloads API, `/latest`). */
+function encodePackagePath(packageName: string): string {
+  return packageName
+    .split("/")
+    .map((segment, index) =>
+      index === 0 && segment.startsWith("@") ? `@${encodeURIComponent(segment.slice(1))}` : encodeURIComponent(segment)
+    )
+    .join("/");
+}
+
+function readString(value: string | { url?: string; name?: string; type?: string } | undefined): string {
+  if (!value) {
+    return "";
+  }
+  if (typeof value === "string") {
+    return value;
+  }
+  return value.url ?? value.name ?? value.type ?? "";
+}
+
+class HttpStatusError extends Error {
+  constructor(readonly status: number, message: string) {
+    super(message);
+  }
+}
+
 export class PackageInfoProvider {
-  private packageInfoCache: Map<
-    string,
-    { info: PackageInfo | null; timestamp: number }
-  > = new Map();
-  private projectPackages: Map<string, string> = new Map(); // Map of package name to version
-  private fetchRetryCount = 3;
-  private fetchRetryDelay = 1000; // ms
-  private packageJsonWatcher: vscode.FileSystemWatcher | null = null;
+  private packageInfoCache: Map<string, CacheEntry> = new Map();
+  private failureCache: Map<string, number> = new Map();
+  private inFlight: Map<string, Promise<PackageInfo | null>> = new Map();
+  /** package name -> declared version range */
+  private projectPackages: Map<string, string> = new Map();
+  private pathAliases: string[] = [];
+  private workspaceRoots: string[] = [];
+  private projectPackagesReady: Promise<void> = Promise.resolve();
+  private readonly fetchRetryCount = 3;
+  private readonly fetchRetryDelay = 1000; // ms
+  private readonly watchers: vscode.FileSystemWatcher[] = [];
+  private readonly osvClient = new OsvClient();
 
   constructor(private storage: vscode.Memento) {
-    // Load cache from storage
-    const cachedData = this.storage.get<{
-      [key: string]: { info: PackageInfo | null; timestamp: number };
-    }>("npmPackageInfoCache");
+    const cachedData = this.storage.get<Record<string, CacheEntry>>(CACHE_STORAGE_KEY);
     if (cachedData) {
       this.packageInfoCache = new Map(Object.entries(cachedData));
     }
-
-    // Load project packages
-    this.loadProjectPackages();
-
-    // Watch for changes to package.json files
-    this.watchPackageJsonFiles();
-  }
-
-  // Watch for changes to package.json files
-  private watchPackageJsonFiles(): void {
-    if (this.packageJsonWatcher) {
-      this.packageJsonWatcher.dispose();
+    if (this.storage.get(LEGACY_CACHE_STORAGE_KEY) !== undefined) {
+      void this.storage.update(LEGACY_CACHE_STORAGE_KEY, undefined);
     }
 
-    this.packageJsonWatcher =
-      vscode.workspace.createFileSystemWatcher("**/package.json");
-
-    this.packageJsonWatcher.onDidChange(() => {
-      this.loadProjectPackages();
-    });
-
-    this.packageJsonWatcher.onDidCreate(() => {
-      this.loadProjectPackages();
-    });
-
-    this.packageJsonWatcher.onDidDelete(() => {
-      this.loadProjectPackages();
-    });
+    this.projectPackagesReady = this.loadProjectPackages();
+    this.watchProjectFiles();
   }
 
-  // Load packages from all package.json files in the workspace
-  private loadProjectPackages(): void {
-    this.projectPackages.clear();
+  // ---------------------------------------------------------------------------
+  // Project discovery (package.json dependencies, tsconfig/jsconfig path aliases)
+  // ---------------------------------------------------------------------------
 
-    if (!vscode.workspace.workspaceFolders) {
-      return;
-    }
-
-    // Find all package.json files in the workspace
-    vscode.workspace
-      .findFiles("**/package.json", "**/node_modules/**")
-      .then((packageJsonFiles) => {
-        // Process each package.json file
-        packageJsonFiles.forEach((fileUri) => {
-          try {
-            const fileContent = fs.readFileSync(fileUri.fsPath, "utf8");
-            const packageJson = JSON.parse(fileContent) as ProjectPackage;
-
-            // Add dependencies to the map
-            this.addDependenciesToMap(packageJson.dependencies);
-            this.addDependenciesToMap(packageJson.devDependencies);
-            this.addDependenciesToMap(packageJson.peerDependencies);
-            this.addDependenciesToMap(packageJson.optionalDependencies);
-
-            console.log(
-              `Loaded ${this.projectPackages.size} packages from ${fileUri.fsPath}`
-            );
-          } catch (error) {
-            console.error(
-              `Error loading package.json from ${fileUri.fsPath}:`,
-              error
-            );
-          }
-        });
-      });
+  /** Resolves once the initial (or latest) package.json / tsconfig scan has finished. */
+  ensureProjectPackagesLoaded(): Promise<void> {
+    return this.projectPackagesReady;
   }
 
-  // Add dependencies to the map
-  private addDependenciesToMap(dependencies?: Record<string, string>): void {
-    if (!dependencies) {
-      return;
-    }
-
-    for (const [name, version] of Object.entries(dependencies)) {
-      this.projectPackages.set(name, version);
-    }
+  /** Alias of {@link ensureProjectPackagesLoaded}. */
+  ensureLoaded(): Promise<void> {
+    return this.ensureProjectPackagesLoaded();
   }
 
-  // Check if a package is installed in the project
+  getProjectPackages(): string[] {
+    return Array.from(this.projectPackages.keys());
+  }
+
+  /** `compilerOptions.paths` keys from every tsconfig/jsconfig in the workspace. */
+  getPathAliases(): string[] {
+    return [...this.pathAliases];
+  }
+
   isPackageInProject(packageName: string): boolean {
     return this.projectPackages.has(packageName);
   }
 
-  // Get the installed version of a package
   getInstalledVersion(packageName: string): string | undefined {
     return this.projectPackages.get(packageName);
   }
 
-  // Get package info from npm registry with retry logic
-  async getPackageInfo(packageName: string): Promise<PackageInfo | null> {
-    const cacheTimeout =
-      (vscode.workspace
-        .getConfiguration("npmImportValidator")
-        .get("cacheTimeout") as number) || 86400;
-    const now = Date.now();
-
-    // Check cache first
-    if (this.packageInfoCache.has(packageName)) {
-      const cached = this.packageInfoCache.get(packageName)!;
-      if (now - cached.timestamp < cacheTimeout * 1000) {
-        return cached.info;
-      }
-    }
-
-    // Check if package is in project first
-    const isInProject = this.isPackageInProject(packageName);
-    const installedVersion = this.getInstalledVersion(packageName);
-
-    // If the package is in the project, we can assume it exists on npm
-    if (isInProject && installedVersion) {
-      console.log(
-        `Package ${packageName} found in project with version ${installedVersion}`
-      );
-
-      // Try to get more info from npm, but don't fail if we can't
+  /** Exact version installed in a workspace-root `node_modules`, if any. */
+  getResolvedVersion(packageName: string): string | undefined {
+    for (const root of this.workspaceRoots) {
       try {
-        const npmInfo = await this.fetchPackageInfoFromNpm(packageName);
-        if (npmInfo) {
-          return npmInfo;
+        const manifestPath = path.join(root, "node_modules", ...packageName.split("/"), "package.json");
+        const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8")) as { version?: string };
+        if (typeof manifest.version === "string") {
+          return manifest.version;
         }
-      } catch (error) {
-        console.log(
-          `Couldn't fetch npm info for ${packageName}, using project info instead`
-        );
+      } catch {
+        // not installed under this root
       }
-
-      // Create a minimal package info from project data
-      const minimalInfo: PackageInfo = {
-        name: packageName,
-        version: installedVersion,
-        description: "Package found in project dependencies",
-        homepage: "",
-        repository: "",
-        license: "Unknown",
-        author: "",
-        keywords: [],
-        downloads: 0,
-        isInProject: true,
-      };
-
-      // Cache the result
-      this.packageInfoCache.set(packageName, {
-        info: minimalInfo,
-        timestamp: now,
-      });
-      this.saveCache();
-
-      return minimalInfo;
     }
+    return undefined;
+  }
 
-    // If not in project, fetch from npm
-    try {
-      const packageInfo = await this.fetchPackageInfoFromNpm(packageName);
-
-      // Cache the result
-      this.packageInfoCache.set(packageName, {
-        info: packageInfo,
-        timestamp: now,
-      });
-      this.saveCache();
-
-      return packageInfo;
-    } catch (error) {
-      console.error(`Error fetching package info for ${packageName}:`, error);
-
-      // Cache the negative result to avoid repeated failed requests
-      this.packageInfoCache.set(packageName, { info: null, timestamp: now });
-      this.saveCache();
-
-      return null;
+  private watchProjectFiles(): void {
+    const reload = () => {
+      this.projectPackagesReady = this.loadProjectPackages();
+    };
+    for (const pattern of ["**/package.json", "**/{tsconfig,jsconfig}*.json"]) {
+      const watcher = vscode.workspace.createFileSystemWatcher(pattern);
+      watcher.onDidChange(reload);
+      watcher.onDidCreate(reload);
+      watcher.onDidDelete(reload);
+      this.watchers.push(watcher);
     }
   }
 
-  // Fetch package info from npm registry with retry logic
-  private async fetchPackageInfoFromNpm(
-    packageName: string
-  ): Promise<PackageInfo | null> {
+  private async loadProjectPackages(): Promise<void> {
+    const folders = vscode.workspace.workspaceFolders;
+    const packages = new Map<string, string>();
+    const aliases = new Set<string>();
+    this.workspaceRoots = folders ? folders.map((f) => f.uri.fsPath) : [];
+
+    if (!folders) {
+      this.projectPackages = packages;
+      this.pathAliases = [];
+      return;
+    }
+
+    try {
+      const [packageJsonFiles, tsconfigFiles] = await Promise.all([
+        vscode.workspace.findFiles("**/package.json", "**/node_modules/**"),
+        vscode.workspace.findFiles("**/{tsconfig,jsconfig}*.json", "**/node_modules/**"),
+      ]);
+
+      await Promise.all(
+        packageJsonFiles.map(async (fileUri) => {
+          try {
+            const packageJson = JSON.parse(await fs.promises.readFile(fileUri.fsPath, "utf8")) as ProjectPackageJson;
+            for (const deps of [
+              packageJson.dependencies,
+              packageJson.devDependencies,
+              packageJson.peerDependencies,
+              packageJson.optionalDependencies,
+            ]) {
+              for (const [name, version] of Object.entries(deps ?? {})) {
+                packages.set(name, String(version));
+              }
+            }
+            // Monorepo/workspace packages are importable by name but are not on npm.
+            if (packageJson.name && !packages.has(packageJson.name)) {
+              packages.set(packageJson.name, "workspace");
+            }
+          } catch (error) {
+            console.error(`Error loading package.json from ${fileUri.fsPath}:`, error);
+          }
+        })
+      );
+
+      await Promise.all(
+        tsconfigFiles.map(async (fileUri) => {
+          try {
+            for (const alias of extractTsConfigPathAliases(await fs.promises.readFile(fileUri.fsPath, "utf8"))) {
+              aliases.add(alias);
+            }
+          } catch (error) {
+            console.error(`Error loading path aliases from ${fileUri.fsPath}:`, error);
+          }
+        })
+      );
+    } catch (error) {
+      console.error("Error discovering project packages:", error);
+    }
+
+    this.projectPackages = packages;
+    this.pathAliases = Array.from(aliases);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Registry metadata
+  // ---------------------------------------------------------------------------
+
+  async getPackageInfo(packageName: string): Promise<PackageInfo | null> {
+    const cacheTimeout =
+      vscode.workspace.getConfiguration("npmImportValidator").get<number>("cacheTimeout") || 86400;
+    const now = Date.now();
+
+    const cached = this.packageInfoCache.get(packageName);
+    if (cached && now - cached.timestamp < cacheTimeout * 1000) {
+      return this.withProjectState(cached.info, packageName);
+    }
+
+    const failedAt = this.failureCache.get(packageName);
+    if (failedAt !== undefined && now - failedAt < FAILURE_CACHE_MS) {
+      return this.minimalProjectInfo(packageName);
+    }
+
+    const pending = this.inFlight.get(packageName);
+    if (pending) {
+      return pending;
+    }
+
+    const request = this.resolvePackageInfo(packageName).finally(() => {
+      this.inFlight.delete(packageName);
+    });
+    this.inFlight.set(packageName, request);
+    return request;
+  }
+
+  private async resolvePackageInfo(packageName: string): Promise<PackageInfo | null> {
+    try {
+      const info = await this.fetchPackageInfoFromNpm(packageName);
+      this.packageInfoCache.set(packageName, { info, timestamp: Date.now() });
+      this.failureCache.delete(packageName);
+      this.saveCache();
+      return this.withProjectState(info, packageName);
+    } catch (error) {
+      console.error(`Error fetching package info for ${packageName}:`, error);
+      // Don't persist transient failures; retry after FAILURE_CACHE_MS.
+      this.failureCache.set(packageName, Date.now());
+      return this.minimalProjectInfo(packageName);
+    }
+  }
+
+  /** `isInProject` can change after caching (package.json edits), so it is applied on read. */
+  private withProjectState(info: PackageInfo | null, packageName: string): PackageInfo | null {
+    if (!info) {
+      return null;
+    }
+    return { ...info, isInProject: this.isPackageInProject(packageName) };
+  }
+
+  private minimalProjectInfo(packageName: string): PackageInfo | null {
+    const installedVersion = this.getInstalledVersion(packageName);
+    if (!installedVersion) {
+      return null;
+    }
+    return {
+      name: packageName,
+      version: this.getResolvedVersion(packageName) ?? installedVersion,
+      description: "Package found in project dependencies (registry unavailable)",
+      homepage: "",
+      repository: "",
+      license: "Unknown",
+      author: "",
+      keywords: [],
+      downloads: 0,
+      isInProject: true,
+      source: "project",
+    };
+  }
+
+  /**
+   * Fetches registry + trust metadata. Returns `null` when the package does not exist
+   * (HTTP 404); throws on network errors after retries.
+   */
+  private async fetchPackageInfoFromNpm(packageName: string): Promise<PackageInfo | null> {
     let lastError: Error | null = null;
 
-    // Implement retry logic
     for (let attempt = 1; attempt <= this.fetchRetryCount; attempt++) {
       try {
-        // Use a timeout for the fetch request
-        const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), 10000); // 10 second timeout
-
-        const response = await fetch(
-          `https://registry.npmjs.org/${packageName}`,
-          {
-            signal: controller.signal,
-            headers: {
-              accept: "application/json",
-              ["User-Agent"]: "npm-import-validator-vscode-extension",
-            },
-          }
+        const manifest = await this.fetchJson<NpmVersionManifest>(
+          `${REGISTRY_URL}/${encodePackagePath(packageName)}/latest`
         );
-
-        clearTimeout(timeoutId);
-
-        if (response.status === 404) {
-          // Package not found
+        if (manifest === null) {
           return null;
         }
 
-        if (!response.ok) {
-          throw new Error(
-            `Failed to fetch package info: ${response.statusText} (${response.status})`
-          );
-        }
+        const isInProject = this.isPackageInProject(packageName);
+        const config = vscode.workspace.getConfiguration("npmImportValidator");
+        const checkOsv = config.get<boolean>("checkOsvVulnerabilities", true);
+        const advisoryVersion = this.getResolvedVersion(packageName) ?? manifest.version;
 
-        const data = (await response.json()) as NpmPackageData;
+        const [downloads, advisories] = await Promise.all([
+          this.fetchDownloads(packageName),
+          checkOsv ? this.osvClient.queryPackage(packageName, advisoryVersion) : Promise.resolve([]),
+        ]);
 
-        // Get download count with separate try/catch to avoid failing the whole request
-        let downloads = 0;
-        try {
-          const downloadsResponse = await fetch(
-            `https://api.npmjs.org/downloads/point/last-month/${packageName}`,
-            {
-              headers: {
-                Accept: "application/json",
-                "User-Agent": "npm-import-validator-vscode-extension",
-              },
-            }
-          );
-
-          if (downloadsResponse.ok) {
-            const downloadsData =
-              (await downloadsResponse.json()) as NpmDownloadsData;
-            downloads = downloadsData.downloads;
-          }
-        } catch (downloadError) {
-          console.error(
-            `Error fetching download count for ${packageName}:`,
-            downloadError
-          );
-          // Continue without download count
-        }
-
-        // Extract author name
-        let author = "";
-        if (data.author) {
-          if (typeof data.author === "string") {
-            author = data.author;
-          } else if (data.author.name) {
-            author = data.author.name;
+        let createdAt: string | undefined;
+        let modifiedAt: string | undefined;
+        let maintainers = manifest.maintainers;
+        if (!isInProject && (downloads === undefined || downloads < PACKUMENT_FETCH_MAX_DOWNLOADS)) {
+          try {
+            const packument = await this.fetchJson<NpmPackument>(
+              `${REGISTRY_URL}/${encodeRegistryPackageName(packageName)}`
+            );
+            createdAt = packument?.time?.created;
+            modifiedAt = packument?.time?.modified;
+            maintainers = packument?.maintainers ?? maintainers;
+          } catch (error) {
+            console.error(`Error fetching publish history for ${packageName}:`, error);
           }
         }
 
-        const packageInfo: PackageInfo = {
-          name: data.name,
-          version: data.distTags?.latest || data.version,
-          description: data.description || "",
-          homepage: data.homepage || "",
-          repository: data.repository?.url || "",
-          license: data.license || "Unknown",
-          author,
-          keywords: data.keywords || [],
-          downloads,
-          isInProject: this.isPackageInProject(packageName),
+        const scripts = manifest.scripts ?? {};
+        const repository = readString(manifest.repository);
+
+        return {
+          name: manifest.name ?? packageName,
+          version: manifest.version ?? "",
+          description: manifest.description ?? "",
+          homepage: manifest.homepage ?? "",
+          repository,
+          license: readString(manifest.license) || "Unknown",
+          author: readString(manifest.author),
+          keywords: Array.isArray(manifest.keywords) ? manifest.keywords : [],
+          downloads: downloads ?? 0,
+          isInProject,
+          source: "registry",
+          createdAt,
+          modifiedAt,
+          deprecated: typeof manifest.deprecated === "string" ? manifest.deprecated : undefined,
+          hasInstallScripts: Boolean(scripts.preinstall || scripts.install || scripts.postinstall),
+          maintainersCount: Array.isArray(maintainers) ? maintainers.length : undefined,
+          hasRepository: repository.length > 0,
+          advisories,
         };
-
-        return packageInfo;
       } catch (error) {
         lastError = error instanceof Error ? error : new Error(String(error));
-
-        // If it's an abort error (timeout), log it specifically
-        if (error instanceof Error && error.name === "AbortError") {
-          console.error(
-            `Timeout fetching package info for ${packageName} (attempt ${attempt}/${this.fetchRetryCount})`
-          );
-        } else {
-          console.error(
-            `Error fetching package info for ${packageName} (attempt ${attempt}/${this.fetchRetryCount}):`,
-            error
-          );
-        }
-
-        // If we have more attempts, wait before retrying
+        console.error(
+          `Error fetching package info for ${packageName} (attempt ${attempt}/${this.fetchRetryCount}):`,
+          lastError.name === "AbortError" ? "timeout" : lastError
+        );
         if (attempt < this.fetchRetryCount) {
-          await new Promise((resolve) =>
-            setTimeout(resolve, this.fetchRetryDelay * attempt)
-          ); // Exponential backoff
+          await new Promise((resolve) => setTimeout(resolve, this.fetchRetryDelay * attempt));
         }
       }
     }
 
-    // If we get here, all attempts failed
-    throw (
-      lastError ||
-      new Error(
-        `Failed to fetch package info for ${packageName} after ${this.fetchRetryCount} attempts`
-      )
-    );
+    throw lastError ?? new Error(`Failed to fetch package info for ${packageName}`);
   }
 
-  // Save cache to storage
+  private async fetchDownloads(packageName: string): Promise<number | undefined> {
+    try {
+      const data = await this.fetchJson<NpmDownloadsData>(`${DOWNLOADS_URL}/${encodePackagePath(packageName)}`);
+      return typeof data?.downloads === "number" ? data.downloads : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** GET JSON with timeout. Returns `null` on 404, throws on other failures. */
+  private async fetchJson<T>(url: string): Promise<T | null> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+    try {
+      const response = await fetch(url, {
+        signal: controller.signal,
+        headers: { accept: "application/json", "user-agent": USER_AGENT },
+      });
+      if (response.status === 404) {
+        return null;
+      }
+      if (!response.ok) {
+        throw new HttpStatusError(response.status, `${url} -> ${response.status} ${response.statusText}`);
+      }
+      return (await response.json()) as T;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Cache & lifecycle
+  // ---------------------------------------------------------------------------
+
   private saveCache(): void {
-    const cacheObject = Object.fromEntries(this.packageInfoCache);
-    this.storage.update("npmPackageInfoCache", cacheObject);
+    void this.storage.update(CACHE_STORAGE_KEY, Object.fromEntries(this.packageInfoCache));
   }
 
-  // Clear cache
   clearCache(): void {
     this.packageInfoCache.clear();
-    this.storage.update("npmPackageInfoCache", {});
+    this.failureCache.clear();
+    this.osvClient.clearCache();
+    void this.storage.update(CACHE_STORAGE_KEY, {});
   }
 
-  // Dispose resources
   dispose(): void {
-    if (this.packageJsonWatcher) {
-      this.packageJsonWatcher.dispose();
+    for (const watcher of this.watchers) {
+      watcher.dispose();
     }
+    this.watchers.length = 0;
   }
 }
