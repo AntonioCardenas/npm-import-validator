@@ -356,7 +356,8 @@
     "lint": "eslint src --ext ts",
     "test": "npm run test:unit",
     "test:unit": "tsc -p tsconfig.unit.json && mocha \"out-unit/test/**/*.test.js\"",
-    "pretest": "npm run compile && npm run lint"
+    "pretest": "npm run compile && npm run lint",
+    "test:integration": "npm run compile && tsc -p . --outDir out && node ./out/test/integration/runTest.js"
   },
   "devDependencies": {
     "@types/glob": "^8.1.0",
@@ -365,7 +366,7 @@
     "@types/vscode": "~1.82.0",
     "@typescript-eslint/eslint-plugin": "^5.59.1",
     "@typescript-eslint/parser": "^5.59.1",
-    "@vscode/test-electron": "^2.3.0",
+    "@vscode/test-electron": "^3.1.0",
     "eslint": "^8.39.0",
     "glob": "^8.1.0",
     "mocha": "^10.2.0",
@@ -373,6 +374,5 @@
     "typescript": "^5.0.4",
     "webpack": "^5.81.0",
     "webpack-cli": "^5.0.2"
-  },
-  "dependencies": {}
+  }
 }

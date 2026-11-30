@@ -22,7 +22,7 @@ All notable changes to the "npm-import-validator" extension are documented in th
   - A "Security Warnings" group in the sidebar and security statistics.
 - **Commands:** `trustPackage`, `openSocketPage`.
 - **Settings:** `validateOnType`, `enableSecurityChecks`, `enableHomographDetection`, `enableTyposquatDetection`, `enableTrustAnalysis`, `checkOsvVulnerabilities`, `securitySeverityLevel`, `trustedPackages`, `newPackageAgeThresholdDays`, `minDownloadsThreshold`.
-- **Tests:** `npm run test:unit` runs a headless Mocha suite (113 tests).
+- **Tests:** `npm run test:unit` runs a headless Mocha suite (113 tests). `npm run test:integration` drives the extension inside VS Code (11 tests, verified on 1.82.0 and 1.148.0).
 - `docs/ECOSYSTEM_AND_SECURITY_EVALUATION.md`: assesses other package ecosystems and sets out a roadmap.
 
 ### Fixed
@@ -38,6 +38,11 @@ All notable changes to the "npm-import-validator" extension are documented in th
 - The exclude-glob conversion mangled `**` patterns.
 - Statistics grew every time the same file was re-validated.
 - Node built-ins (`fs`, `path`, `node:*`) are no longer sent to the npm registry.
+- Trusting a package no longer hides malware or vulnerability advisories for it.
+- Hover cards showed escaped package names inside code (`supabase\-js`).
+- The sidebar's inline "Show Package Info" button passed the tree item instead of a package name and failed.
+- The status bar and code lens no longer count informational (low-severity) findings as suspicious imports.
+- Read-only documents such as git diff views are no longer validated.
 
 ### Changed
 

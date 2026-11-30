@@ -11,3 +11,8 @@ vsc-extension-quickstart.md
 **/.eslintrc.json
 **/*.map
 **/*.ts
+out-unit/**
+test-fixtures/**
+tsconfig.unit.json
+pnpm-lock.yaml
+.eslintignore

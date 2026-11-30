@@ -8,6 +8,17 @@ import {
   detectConfusableChars,
 } from "./diagnosticsManager";
 
+/**
+ * Inline code span. Backslash escapes are not processed inside code spans, so the
+ * text must not go through escapeMarkdown (that would render "supabase\-js").
+ */
+function codeSpan(text: string): string {
+  const clean = text.replace(/\r?\n/g, " ");
+  const fence = clean.includes("`") ? "``" : "`";
+  const pad = fence === "``" ? " " : "";
+  return `${fence}${pad}${clean}${pad}${fence}`;
+}
+
 function escapeMarkdown(text: string): string {
   return text
     .replace(/\\/g, "\\\\")
@@ -100,9 +111,7 @@ export class HoverProvider implements vscode.HoverProvider {
     if (matched.isBuiltin) {
       const displaySpecifier = matched.rawSpecifier || matched.importName;
       md.appendMarkdown(
-        `### $(server-environment) \`${escapeMarkdown(
-          displaySpecifier
-        )}\` — Built-in Module\n\n`
+        `### $(server-environment) ${codeSpan(displaySpecifier)} — Built-in Module\n\n`
       );
       md.appendMarkdown(
         `$(check) **Node.js / Runtime Built-in** — Provided natively by the runtime; no npm package installation required.`
@@ -160,9 +169,7 @@ export class HoverProvider implements vscode.HoverProvider {
 
       if (suggestedReplacement) {
         md.appendMarkdown(
-          `\n$(lightbulb) **Suggested package:** \`${escapeMarkdown(
-            suggestedReplacement
-          )}\` *(Use Quick Fix to replace)*\n`
+          `\n$(lightbulb) **Suggested package:** ${codeSpan(suggestedReplacement)} *(Use Quick Fix to replace)*\n`
         );
       }
 
@@ -176,7 +183,7 @@ export class HoverProvider implements vscode.HoverProvider {
     const encodedArg = encodeURIComponent(JSON.stringify([matched.importName]));
 
     if (pkg) {
-      const versionBadge = pkg.version ? ` \`v${escapeMarkdown(pkg.version)}\`` : "";
+      const versionBadge = pkg.version ? ` ${codeSpan(`v${pkg.version}`)}` : "";
       const projectBadge = matched.isInProject
         ? " · $(package) *In package.json*"
         : "";
@@ -184,7 +191,7 @@ export class HoverProvider implements vscode.HoverProvider {
         findings.length === 0 ? " · $(verified) *Verified*" : "";
 
       md.appendMarkdown(
-        `### \`${escapeMarkdown(pkg.name)}\`${versionBadge}${projectBadge}${verifiedBadge}\n\n`
+        `### ${codeSpan(pkg.name)}${versionBadge}${projectBadge}${verifiedBadge}\n\n`
       );
 
       if (pkg.deprecated) {
@@ -242,12 +249,10 @@ export class HoverProvider implements vscode.HoverProvider {
       md.appendMarkdown(links.join(" · "));
     } else {
       md.appendMarkdown(
-        `### \`${escapeMarkdown(matched.importName)}\` — $(error) Not Found on npm\n\n`
+        `### ${codeSpan(matched.importName)} — $(error) Not Found on npm\n\n`
       );
       md.appendMarkdown(
-        `Package \`${escapeMarkdown(
-          matched.importName
-        )}\` was not found on the public npm registry.\n\n`
+        `Package ${codeSpan(matched.importName)} was not found on the public npm registry.\n\n`
       );
       const links: string[] = [`[Inspect on Socket.dev](${socketUrl})`];
       if (findings.length > 0) {
