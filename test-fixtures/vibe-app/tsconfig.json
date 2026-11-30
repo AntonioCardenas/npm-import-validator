@@ -1,0 +1,4 @@
+{
+  // path aliases should be picked up automatically
+  "compilerOptions": { "paths": { "@app/*": ["./src/*"], }, },
+}

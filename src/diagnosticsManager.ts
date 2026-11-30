@@ -237,10 +237,10 @@ export function getEffectiveSecurityFindings(
     return [];
   }
 
+  // Trusting a package silences the name/trust heuristics, but never a known-malware
+  // or vulnerability advisory: a trusted package can still be compromised later.
   const trustedPackages = config.get<string[]>("trustedPackages") || [];
-  if (trustedPackages.includes(result.importName)) {
-    return [];
-  }
+  const isTrusted = trustedPackages.includes(result.importName);
 
   const enableHomograph = config.get<boolean>("enableHomographDetection", true);
   const enableTyposquat = config.get<boolean>("enableTyposquatDetection", true);
@@ -305,6 +305,9 @@ export function getEffectiveSecurityFindings(
 
   // Filter findings according to granular user configuration
   const filtered = rawFindings.filter((finding) => {
+    if (isTrusted) {
+      return finding.kind === "malware-advisory";
+    }
     if (finding.kind === "homograph" || finding.kind === "zero-width") {
       return enableHomograph;
     }
@@ -341,6 +344,17 @@ export function getEffectiveSecurityFindings(
   );
 
   return unique;
+}
+
+/**
+ * Findings that make an import "suspicious" (critical / high / medium). Low-severity
+ * findings, such as an established package that merely resembles a popular name, are
+ * informational and do not count towards suspicious-import totals.
+ */
+export function getSuspiciousSecurityFindings(
+  result: ExtendedImportResult
+): NormalizedSecurityFinding[] {
+  return getEffectiveSecurityFindings(result).filter((f) => f.severity !== "low");
 }
 
 export class DiagnosticsManager {

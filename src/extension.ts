@@ -4,7 +4,7 @@ import { ImportValidator } from "./importValidator";
 import {
   DiagnosticsManager,
   type ExtendedImportResult,
-  getEffectiveSecurityFindings,
+  getSuspiciousSecurityFindings,
   getNpmPackageUrl,
   getSocketPackageUrl,
 } from "./diagnosticsManager";
@@ -91,7 +91,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     )) as ExtendedImportResult[];
     const external = results.filter((r) => !r.isBuiltin);
     const suspiciousCount = external.filter(
-      (r) => getEffectiveSecurityFindings(r).length > 0
+      (r) => getSuspiciousSecurityFindings(r).length > 0
     ).length;
     const invalidCount = external.filter(
       (r) => !r.existsOnNpm && !r.isInProject
@@ -240,7 +240,14 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   context.subscriptions.push(
     vscode.commands.registerCommand(
       "npm-import-validator.showPackageInfo",
-      async (packageName?: string) => {
+      async (
+        packageNameArg?: string | { importResult?: { importName?: string } }
+      ) => {
+        // Tree-view inline actions pass the tree item, not a package name.
+        const packageName =
+          typeof packageNameArg === "string"
+            ? packageNameArg
+            : packageNameArg?.importResult?.importName;
         await commandManager.showPackageInfo(packageName);
       }
     )
@@ -640,6 +647,10 @@ function isPackageJsonDocument(document: vscode.TextDocument): boolean {
 }
 
 function isValidFileType(document: vscode.TextDocument): boolean {
+  // Skip read-only views such as git diffs (`git:`), output panes and remote VFS.
+  if (document.uri.scheme !== "file" && document.uri.scheme !== "untitled") {
+    return false;
+  }
   if (
     [
       "javascript",

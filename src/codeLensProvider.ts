@@ -3,7 +3,7 @@ import type { ImportValidator } from "./importValidator";
 import type { PackageInfoProvider } from "./packageInfoProvider";
 import {
   type ExtendedImportResult,
-  getEffectiveSecurityFindings,
+  getSuspiciousSecurityFindings,
 } from "./diagnosticsManager";
 
 export class CodeLensProvider implements vscode.CodeLensProvider {
@@ -49,8 +49,9 @@ export class CodeLensProvider implements vscode.CodeLensProvider {
         continue;
       }
 
-      // Check security findings FIRST (even if in project or framework list)
-      const findings = getEffectiveSecurityFindings(result);
+      // Check security findings FIRST (even if in project or framework list).
+      // Low-severity findings are informational and keep the normal version lens.
+      const findings = getSuspiciousSecurityFindings(result);
       if (findings.length > 0) {
         const topFinding = findings[0];
         const title = topFinding.suggestedPackage

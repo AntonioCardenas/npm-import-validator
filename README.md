@@ -98,7 +98,10 @@ npm run compile     # development bundle
 npm run package     # production bundle
 npm run lint
 npm run test:unit   # headless Mocha tests for the parser, security engine and OSV client
+npm run test:integration   # drives the extension in a downloaded VS Code (needs network)
 ```
+
+The integration suite opens `test-fixtures/vibe-app` in VS Code 1.82.0, the minimum supported version. Set `VSCODE_TEST_VERSION=stable` to run it against the current release. It checks diagnostics, hovers, code lenses, the homograph Quick Fix (including live re-validation), `package.json` validation and the trust flow against the live npm registry and OSV.dev.
 
 The parser (`src/importParser.ts`), security engine (`src/securityAnalyzer.ts`, `src/security/`) and OSV client (`src/osvClient.ts`) have no `vscode` dependency. You can reuse them from a CLI or a pre-commit hook.
 
