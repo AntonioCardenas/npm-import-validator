@@ -1,7 +1,7 @@
 {
   "name": "npm-import-validator",
   "displayName": "NPM Import Validator",
-  "description": "Validates npm imports and protects vibe-coded apps from look-alike (homograph), typosquatted, slopsquatted and known-malicious packages",
+  "description": "Stops malicious npm packages in AI-written code and AI agent installs: look-alike (homograph) names, typosquats, slopsquats and known malware, with quick fixes, install-time hooks and an MCP server",
   "version": "1.2.0",
   "publisher": "yeoudev",
   "author": {
@@ -19,7 +19,8 @@
   "homepage": "https://github.com/AntonioCardenas/npm-import-validator#readme",
   "icon": "resources/vscode-icon.png",
   "engines": {
-    "vscode": "^1.82.0"
+    "vscode": "^1.82.0",
+    "node": ">=18"
   },
   "categories": [
     "Linters",
@@ -40,16 +41,25 @@
     "package.json",
     "vibe coding",
     "ai",
-    "linter"
+    "linter",
+    "mcp",
+    "ai agents",
+    "claude code",
+    "cursor",
+    "copilot"
   ],
   "activationEvents": [
     "onLanguage:javascript",
     "onLanguage:javascriptreact",
     "onLanguage:typescript",
     "onLanguage:typescriptreact",
-    "workspaceContains:**/package.json"
+    "workspaceContains:**/package.json",
+    "onMcpServerDefinitionProvider:npm-import-validator.mcp"
   ],
   "main": "./dist/extension.js",
+  "bin": {
+    "npm-import-validator": "./dist/cli.js"
+  },
   "contributes": {
     "commands": [
       {
@@ -91,6 +101,16 @@
       {
         "command": "npm-import-validator.showStats",
         "title": "Show NPM Import Validator Statistics"
+      },
+      {
+        "command": "npm-import-validator.setupAgentProtection",
+        "title": "Set Up AI Agent Protection (Claude Code, Cursor, Antigravity, Copilot)",
+        "category": "NPM Import Validator"
+      },
+      {
+        "command": "npm-import-validator.removeAgentProtection",
+        "title": "Remove AI Agent Protection",
+        "category": "NPM Import Validator"
       }
     ],
     "configuration": {
@@ -289,6 +309,11 @@
             "~"
           ],
           "description": "Extra path-alias prefixes treated as local imports (tsconfig/jsconfig compilerOptions.paths are detected automatically)"
+        },
+        "npmImportValidator.registerMcpServer": {
+          "type": "boolean",
+          "default": true,
+          "description": "Offer the npm-import-validator MCP tools (check_install_command, check_packages, scan_imports) to VS Code agents such as Copilot (VS Code 1.101+)"
         }
       }
     },
@@ -370,7 +395,13 @@
           "group": "inline"
         }
       ]
-    }
+    },
+    "mcpServerDefinitionProviders": [
+      {
+        "id": "npm-import-validator.mcp",
+        "label": "NPM Import Validator"
+      }
+    ]
   },
   "scripts": {
     "vscode:prepublish": "npm run package",
@@ -383,7 +414,8 @@
     "test": "npm run test:unit",
     "test:unit": "tsc -p tsconfig.unit.json && mocha \"out-unit/test/**/*.test.js\"",
     "pretest": "npm run compile && npm run lint",
-    "test:integration": "npm run compile && tsc -p . --outDir out && node ./out/test/integration/runTest.js"
+    "test:integration": "npm run compile && tsc -p . --outDir out && node ./out/test/integration/runTest.js",
+    "prepublishOnly": "npm run package"
   },
   "devDependencies": {
     "@types/glob": "^8.1.0",

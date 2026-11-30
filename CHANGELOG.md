@@ -22,8 +22,19 @@ All notable changes to the "npm-import-validator" extension are documented in th
   - A "Security Warnings" group in the sidebar and security statistics.
 - **Commands:** `trustPackage`, `openSocketPage`.
 - **Settings:** `validateOnType`, `enableSecurityChecks`, `enableHomographDetection`, `enableTyposquatDetection`, `enableTrustAnalysis`, `checkOsvVulnerabilities`, `securitySeverityLevel`, `trustedPackages`, `newPackageAgeThresholdDays`, `minDownloadsThreshold`.
-- **Tests:** `npm run test:unit` runs a headless Mocha suite (113 tests). `npm run test:integration` drives the extension inside VS Code (11 tests, verified on 1.82.0 and 1.148.0).
+- **Tests:** `npm run test:unit` runs a headless Mocha suite (140 tests). `npm run test:integration` drives the extension inside VS Code (16 tests, verified on 1.82.0 and 1.148.0), including agent setup in an isolated HOME.
 - `docs/ECOSYSTEM_AND_SECURITY_EVALUATION.md`: assesses other package ecosystems and sets out a roadmap.
+- **AI agent protection:**
+  - The **Set Up AI Agent Protection** command installs a guard that checks `npm`/`pnpm`/`yarn`/`bun` installs and `npx`/`dlx`/`create` commands before an agent runs them:
+    - **Claude Code** gets a `PreToolUse` hook and MCP tools;
+    - **Cursor** gets a `beforeShellExecution` hook and MCP tools;
+    - **Antigravity** gets MCP tools, rules and an opt-in experimental hook;
+    - **VS Code / Copilot** gets the MCP server through the provider API;
+    - every agent gets an `AGENTS.md` rules section.
+  - Risky installs are blocked, with the reason and a safer command. Doubtful ones ask the user. The guard never auto-approves a command.
+  - **Remove AI Agent Protection** undoes it.
+- **CLI** (`dist/cli.js`, `bin: npm-import-validator`): `check`, `check-command`, `scan`, `hook <agent>` and `mcp`. It has no runtime dependencies, and its MCP server is written from scratch with three read-only tools: `check_install_command`, `check_packages` and `scan_imports`.
+- **Install-command parser:** handles chained commands, `sudo`/`env` wrappers, global flags before the subcommand, `npm:` aliases and `create`/`init` initializers. It flags git, URL and file sources and custom registries.
 
 ### Fixed
 

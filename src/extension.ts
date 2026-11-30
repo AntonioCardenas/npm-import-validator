@@ -19,6 +19,13 @@ import { FileProcessor } from "./fileProcessor";
 import { ensureActivation } from "./activation";
 import { StatisticsTreeDataProvider } from "./statisticsTreeDataProvider";
 import { SettingsTreeDataProvider } from "./settingsTreeDataProvider";
+import {
+  ensureAgentCli,
+  maybeSuggestAgentProtection,
+  registerMcpServerProvider,
+  removeAgentProtection,
+  setupAgentProtection,
+} from "./agentSetup";
 
 interface ExtendedStats {
   totalFiles: number;
@@ -616,6 +623,24 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       }
     })
   );
+
+  // AI agent protection: commands, MCP server for VS Code agents, CLI refresh
+  context.subscriptions.push(
+    vscode.commands.registerCommand("npm-import-validator.setupAgentProtection", (ids?: unknown) =>
+      setupAgentProtection(context, ids)
+    ),
+    vscode.commands.registerCommand("npm-import-validator.removeAgentProtection", (options?: unknown) =>
+      removeAgentProtection(options)
+    )
+  );
+  registerMcpServerProvider(context);
+  try {
+    // Keep an existing ~/.npm-import-validator/cli.js in step with this version.
+    ensureAgentCli(context, false);
+  } catch (error) {
+    console.error("Could not refresh the npm-import-validator agent CLI:", error);
+  }
+  setTimeout(() => void maybeSuggestAgentProtection(context), 5000);
 
   // Validate the current file if one is open on activation
   if (

@@ -370,7 +370,7 @@ export function extractTsConfigPathAliases(jsoncText: string): string[] {
   }
 }
 
-function stripJsonCommentsAndTrailingCommas(input: string): string {
+export function stripJsonCommentsAndTrailingCommas(input: string): string {
   let out = "";
   let i = 0;
   const len = input.length;

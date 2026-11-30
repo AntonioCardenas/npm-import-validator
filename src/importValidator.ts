@@ -15,7 +15,7 @@ import {
   type SecurityFinding,
   type TrustMetadataInput,
 } from "./security";
-import type { OsvAdvisory } from "./osvClient";
+import type { PackageMetadata } from "./core/registryClient";
 
 export type ImportType = ParsedImportType | "export-from";
 
@@ -42,28 +42,8 @@ export interface ImportResult {
   securityFindings?: SecurityFinding[];
 }
 
-export interface PackageInfo {
-  name: string;
-  version: string;
-  description: string;
-  homepage: string;
-  repository: string;
-  license: string;
-  author: string;
-  keywords: string[];
-  /** Downloads over the last month. */
-  downloads: number;
-  isInProject?: boolean;
-  /** `project` = synthesized from package.json because the registry was unreachable. */
-  source?: "registry" | "project";
-  createdAt?: string;
-  modifiedAt?: string;
-  deprecated?: string;
-  hasInstallScripts?: boolean;
-  maintainersCount?: number;
-  hasRepository?: boolean;
-  advisories?: OsvAdvisory[];
-}
+/** Registry metadata and trust signals (shared with the CLI / MCP server). */
+export type PackageInfo = PackageMetadata;
 
 interface DocumentCacheEntry {
   version: number;

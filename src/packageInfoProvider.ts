@@ -3,35 +3,9 @@ import * as fs from "fs";
 import * as path from "path";
 import type { PackageInfo } from "./importValidator";
 import { extractTsConfigPathAliases } from "./importParser";
-import { OsvClient } from "./osvClient";
+import { RegistryClient } from "./core/registryClient";
 
-/** Version manifest as returned by `https://registry.npmjs.org/<pkg>/latest`. */
-interface NpmVersionManifest {
-  name?: string;
-  version?: string;
-  description?: string;
-  homepage?: string;
-  repository?: string | { url?: string };
-  license?: string | { type?: string };
-  author?: string | { name?: string };
-  keywords?: string[];
-  deprecated?: string;
-  scripts?: Record<string, string>;
-  maintainers?: unknown[];
-}
-
-/** Subset of the full packument (`https://registry.npmjs.org/<pkg>`). */
-interface NpmPackument {
-  name?: string;
-  "dist-tags"?: { latest?: string };
-  time?: { created?: string; modified?: string };
-  versions?: Record<string, NpmVersionManifest>;
-  maintainers?: unknown[];
-}
-
-interface NpmDownloadsData {
-  downloads?: number;
-}
+export { encodeRegistryPackageName } from "./core/registryClient";
 
 interface ProjectPackageJson {
   name?: string;
@@ -46,51 +20,11 @@ interface CacheEntry {
   timestamp: number;
 }
 
-const REGISTRY_URL = "https://registry.npmjs.org";
-const DOWNLOADS_URL = "https://api.npmjs.org/downloads/point/last-month";
-const USER_AGENT = "npm-import-validator-vscode-extension";
-const REQUEST_TIMEOUT_MS = 10000;
 /** Bumped whenever PackageInfo's shape changes so stale persisted entries are dropped. */
 const CACHE_STORAGE_KEY = "npmPackageInfoCache.v2";
 const LEGACY_CACHE_STORAGE_KEY = "npmPackageInfoCache";
 /** Transient failures (offline, timeouts) are only remembered briefly. */
 const FAILURE_CACHE_MS = 5 * 60 * 1000;
-/**
- * Creation dates only matter for slopsquat checks on little-used packages, and the full
- * packument can be several MB for popular ones, so it is fetched only below this.
- */
-const PACKUMENT_FETCH_MAX_DOWNLOADS = 50_000;
-
-/** `@scope/name` -> `@scope%2Fname`, `name` -> `name` (registry document URLs). */
-export function encodeRegistryPackageName(packageName: string): string {
-  return encodeURIComponent(packageName).replace(/^%40/, "@");
-}
-
-/** `@scope/name` -> `@scope/name` with each segment URL-encoded (downloads API, `/latest`). */
-function encodePackagePath(packageName: string): string {
-  return packageName
-    .split("/")
-    .map((segment, index) =>
-      index === 0 && segment.startsWith("@") ? `@${encodeURIComponent(segment.slice(1))}` : encodeURIComponent(segment)
-    )
-    .join("/");
-}
-
-function readString(value: string | { url?: string; name?: string; type?: string } | undefined): string {
-  if (!value) {
-    return "";
-  }
-  if (typeof value === "string") {
-    return value;
-  }
-  return value.url ?? value.name ?? value.type ?? "";
-}
-
-class HttpStatusError extends Error {
-  constructor(readonly status: number, message: string) {
-    super(message);
-  }
-}
 
 export class PackageInfoProvider {
   private packageInfoCache: Map<string, CacheEntry> = new Map();
@@ -101,10 +35,8 @@ export class PackageInfoProvider {
   private pathAliases: string[] = [];
   private workspaceRoots: string[] = [];
   private projectPackagesReady: Promise<void> = Promise.resolve();
-  private readonly fetchRetryCount = 3;
-  private readonly fetchRetryDelay = 1000; // ms
   private readonly watchers: vscode.FileSystemWatcher[] = [];
-  private readonly osvClient = new OsvClient();
+  private readonly registry = new RegistryClient({ userAgent: "npm-import-validator-vscode-extension" });
 
   constructor(private storage: vscode.Memento) {
     const cachedData = this.storage.get<Record<string, CacheEntry>>(CACHE_STORAGE_KEY);
@@ -318,110 +250,12 @@ export class PackageInfoProvider {
    * Fetches registry + trust metadata. Returns `null` when the package does not exist
    * (HTTP 404); throws on network errors after retries.
    */
-  private async fetchPackageInfoFromNpm(packageName: string): Promise<PackageInfo | null> {
-    let lastError: Error | null = null;
-
-    for (let attempt = 1; attempt <= this.fetchRetryCount; attempt++) {
-      try {
-        const manifest = await this.fetchJson<NpmVersionManifest>(
-          `${REGISTRY_URL}/${encodePackagePath(packageName)}/latest`
-        );
-        if (manifest === null) {
-          return null;
-        }
-
-        const isInProject = this.isPackageInProject(packageName);
-        const config = vscode.workspace.getConfiguration("npmImportValidator");
-        const checkOsv = config.get<boolean>("checkOsvVulnerabilities", true);
-        const advisoryVersion = this.getResolvedVersion(packageName) ?? manifest.version;
-
-        const [downloads, advisories] = await Promise.all([
-          this.fetchDownloads(packageName),
-          checkOsv ? this.osvClient.queryPackage(packageName, advisoryVersion) : Promise.resolve([]),
-        ]);
-
-        let createdAt: string | undefined;
-        let modifiedAt: string | undefined;
-        let maintainers = manifest.maintainers;
-        if (!isInProject && (downloads === undefined || downloads < PACKUMENT_FETCH_MAX_DOWNLOADS)) {
-          try {
-            const packument = await this.fetchJson<NpmPackument>(
-              `${REGISTRY_URL}/${encodeRegistryPackageName(packageName)}`
-            );
-            createdAt = packument?.time?.created;
-            modifiedAt = packument?.time?.modified;
-            maintainers = packument?.maintainers ?? maintainers;
-          } catch (error) {
-            console.error(`Error fetching publish history for ${packageName}:`, error);
-          }
-        }
-
-        const scripts = manifest.scripts ?? {};
-        const repository = readString(manifest.repository);
-
-        return {
-          name: manifest.name ?? packageName,
-          version: manifest.version ?? "",
-          description: manifest.description ?? "",
-          homepage: manifest.homepage ?? "",
-          repository,
-          license: readString(manifest.license) || "Unknown",
-          author: readString(manifest.author),
-          keywords: Array.isArray(manifest.keywords) ? manifest.keywords : [],
-          downloads: downloads ?? 0,
-          isInProject,
-          source: "registry",
-          createdAt,
-          modifiedAt,
-          deprecated: typeof manifest.deprecated === "string" ? manifest.deprecated : undefined,
-          hasInstallScripts: Boolean(scripts.preinstall || scripts.install || scripts.postinstall),
-          maintainersCount: Array.isArray(maintainers) ? maintainers.length : undefined,
-          hasRepository: repository.length > 0,
-          advisories,
-        };
-      } catch (error) {
-        lastError = error instanceof Error ? error : new Error(String(error));
-        console.error(
-          `Error fetching package info for ${packageName} (attempt ${attempt}/${this.fetchRetryCount}):`,
-          lastError.name === "AbortError" ? "timeout" : lastError
-        );
-        if (attempt < this.fetchRetryCount) {
-          await new Promise((resolve) => setTimeout(resolve, this.fetchRetryDelay * attempt));
-        }
-      }
-    }
-
-    throw lastError ?? new Error(`Failed to fetch package info for ${packageName}`);
-  }
-
-  private async fetchDownloads(packageName: string): Promise<number | undefined> {
-    try {
-      const data = await this.fetchJson<NpmDownloadsData>(`${DOWNLOADS_URL}/${encodePackagePath(packageName)}`);
-      return typeof data?.downloads === "number" ? data.downloads : undefined;
-    } catch {
-      return undefined;
-    }
-  }
-
-  /** GET JSON with timeout. Returns `null` on 404, throws on other failures. */
-  private async fetchJson<T>(url: string): Promise<T | null> {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
-    try {
-      const response = await fetch(url, {
-        signal: controller.signal,
-        headers: { accept: "application/json", "user-agent": USER_AGENT },
-      });
-      if (response.status === 404) {
-        return null;
-      }
-      if (!response.ok) {
-        throw new HttpStatusError(response.status, `${url} -> ${response.status} ${response.statusText}`);
-      }
-      return (await response.json()) as T;
-    } finally {
-      clearTimeout(timer);
-    }
+  private fetchPackageInfoFromNpm(packageName: string): Promise<PackageInfo | null> {
+    return this.registry.fetchPackage(packageName, {
+      isInProject: this.isPackageInProject(packageName),
+      advisoryVersion: this.getResolvedVersion(packageName),
+      checkOsv: vscode.workspace.getConfiguration("npmImportValidator").get<boolean>("checkOsvVulnerabilities", true),
+    });
   }
 
   // ---------------------------------------------------------------------------
@@ -435,7 +269,7 @@ export class PackageInfoProvider {
   clearCache(): void {
     this.packageInfoCache.clear();
     this.failureCache.clear();
-    this.osvClient.clearCache();
+    this.registry.osv.clearCache();
     void this.storage.update(CACHE_STORAGE_KEY, {});
   }
 

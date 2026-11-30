@@ -4,7 +4,10 @@
     "outDir": "out-unit",
     "rootDir": "src",
     "sourceMap": false,
-    "types": ["node", "mocha"]
+    "types": [
+      "node",
+      "mocha"
+    ]
   },
   "include": [
     "src/popularPackages.ts",
@@ -12,7 +15,15 @@
     "src/security/**/*.ts",
     "src/importParser.ts",
     "src/osvClient.ts",
+    "src/core/**/*.ts",
+    "src/agent/**/*.ts",
+    "src/cli.ts",
     "src/test/*.test.ts"
   ],
-  "exclude": ["node_modules", "out", "out-unit", "dist"]
+  "exclude": [
+    "node_modules",
+    "out",
+    "out-unit",
+    "dist"
+  ]
 }

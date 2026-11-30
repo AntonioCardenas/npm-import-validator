@@ -1,0 +1,5 @@
+# npm package = the CLI / MCP server only (the VS Code extension ships via vsce).
+/*
+!/dist
+/dist/*
+!/dist/cli.js

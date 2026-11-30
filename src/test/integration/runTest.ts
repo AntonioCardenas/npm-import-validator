@@ -1,3 +1,6 @@
+/* eslint-disable @typescript-eslint/naming-convention -- environment variable names */
+import * as fs from "fs";
+import * as os from "os";
 import * as path from "path";
 import { runTests } from "@vscode/test-electron";
 
@@ -12,12 +15,20 @@ async function main(): Promise<void> {
   const extensionTestsPath = path.resolve(__dirname, "./index");
   const workspacePath = path.resolve(extensionDevelopmentPath, "test-fixtures/vibe-app");
 
-  await runTests({
-    version: process.env.VSCODE_TEST_VERSION ?? "1.82.0",
-    extensionDevelopmentPath,
-    extensionTestsPath,
-    launchArgs: [workspacePath, "--disable-extensions", "--disable-workspace-trust"],
-  });
+  // The extension host gets a throwaway HOME so the AI-agent setup tests write their
+  // config files there, never into the developer's real ~/.claude, ~/.cursor, ~/.gemini.
+  const fakeHome = fs.mkdtempSync(path.join(os.tmpdir(), "niv-home-"));
+  try {
+    await runTests({
+      version: process.env.VSCODE_TEST_VERSION ?? "1.82.0",
+      extensionDevelopmentPath,
+      extensionTestsPath,
+      launchArgs: [workspacePath, "--disable-extensions", "--disable-workspace-trust"],
+      extensionTestsEnv: { HOME: fakeHome, USERPROFILE: fakeHome },
+    });
+  } finally {
+    fs.rmSync(fakeHome, { recursive: true, force: true });
+  }
 }
 
 main().catch((error) => {

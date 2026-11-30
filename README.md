@@ -9,8 +9,8 @@
 </p>
 
 <p align="center">
-  <a href="https://marketplace.visualstudio.com/items?itemName=yeoudev.npm-import-validator"><img src="https://img.shields.io/visual-studio-marketplace/v/yeoudev.npm-import-validator?label=VS%20Marketplace&color=0a7bbb" alt="VS Marketplace version"></a>
-  <a href="https://marketplace.visualstudio.com/items?itemName=yeoudev.npm-import-validator"><img src="https://img.shields.io/visual-studio-marketplace/i/yeoudev.npm-import-validator?color=0a7bbb" alt="Installs"></a>
+  <a href="https://marketplace.visualstudio.com/items?itemName=yeoudev.npm-import-validator"><img src="https://vsmarketplacebadges.dev/version-short/yeoudev.npm-import-validator.svg" alt="VS Marketplace version"></a>
+  <a href="https://marketplace.visualstudio.com/items?itemName=yeoudev.npm-import-validator"><img src="https://vsmarketplacebadges.dev/installs-short/yeoudev.npm-import-validator.svg" alt="Installs"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green" alt="MIT license"></a>
   <img src="https://img.shields.io/badge/VS%20Code-%E2%89%A5%201.82-blue" alt="VS Code 1.82 or newer">
 </p>
@@ -19,7 +19,7 @@
 
 AI assistants write `import` lines faster than anyone reviews them, and attackers know it. They publish packages whose names look right: `rеact` spelled with a Cyrillic `е`, `axois` instead of `axios`, or a name a model tends to hallucinate, registered before you run `npm install`.
 
-NPM Import Validator checks every import as you type and tells you when a package isn't the one you meant.
+NPM Import Validator checks every import as you type and tells you when a package isn't the one you meant. It also guards the **AI agents** themselves (Claude Code, Cursor, Antigravity, Copilot), stopping a malicious `npm install` or `npx` *before it runs*.
 
 ## See it in action
 
@@ -50,6 +50,59 @@ These messages are shortened; the real ones carry more detail. The 💡 Quick Fi
 **Already installed?** It still warns. A typosquat that has already been installed (`npm i axois`) is flagged in your code *and* in `package.json`.
 
 **False positives are rare.** Real packages that merely resemble a popular name (`preact`, `cuid`, `csv-parser`, `react-query`) are recognised. A look-alike with high download counts is shown as informational, not as a threat.
+
+## Protect your AI coding agent
+
+Agents don't just write imports: they run `npm install` and `npx` on their own. Run **NPM Import Validator: Set Up AI Agent Protection** from the Command Palette and pick your agents:
+
+| Agent | What gets set up | What happens on a risky install |
+| --- | --- | --- |
+| **Claude Code** | `PreToolUse` hook in `~/.claude/settings.json`, plus MCP tools (`claude mcp add --scope user`) | Blocked. Claude is told why and gets a safer command |
+| **Cursor** | `beforeShellExecution` hook in `~/.cursor/hooks.json`, plus MCP tools in `~/.cursor/mcp.json` | Blocked. Other installs ask you, showing "✓ checked" |
+| **Antigravity** | MCP tools in `~/.gemini/config/mcp_config.json`, plus rules in `~/.gemini/GEMINI.md`. Optional experimental install hook | The agent checks packages through the tools; the opt-in hook blocks |
+| **VS Code / Copilot** | Registered automatically on VS Code 1.101+ (`npmImportValidator.registerMcpServer`) | Copilot agent mode gets the tools |
+| **Any agent** | A "Dependency safety" section in your project's `AGENTS.md` | Agents are told to check before installing |
+
+A blocked install, as Claude Code sees it:
+
+```text
+npm-import-validator blocked this command because it would install a suspicious package:
+- 'axois': [critical] Known malicious npm package 'axois' flagged by security advisory (MAL-2025-15245)!
+  [high] Potential typosquat of popular package 'axios' (edit distance 1). Did you mean 'axios'?
+Safer command: npm install axios
+Do not retry with the same package name.
+```
+
+**What it decides:**
+- **Blocks** critical and high findings, and names that don't exist on npm (hallucinations).
+- **Asks you** about medium findings, such as deprecated or very new packages, or installs from git or a custom registry.
+- **Never auto-approves** a command. It only denies, asks, or stays out of the way, so your agent's own approval settings keep working.
+
+**Settings it touches:** only its own entries in the files above. Your original file is backed up once as `*.before-npm-import-validator`, and **Remove AI Agent Protection** takes the entries out again. The guard needs Node.js 18+, and installs itself to `~/.npm-import-validator/cli.js`.
+
+### MCP tools
+
+Any MCP-capable agent can call three read-only tools:
+
+| Tool | Use it to |
+| --- | --- |
+| `check_install_command` | Vet a command (`npm i …`, `pnpm add …`, `npx …`, `create …`) **before running it**. Returns block, warn or allow, the reasons, and a safer command |
+| `check_packages` | Vet package names before adding a dependency or writing an import |
+| `scan_imports` | Check every package imported by files, a directory or a code snippet |
+
+### Command line
+
+The same engine works from a terminal or CI:
+
+```bash
+npm-import-validator check axois lodash          # ✖ BLOCK 'axois' … → use 'axios' instead
+npm-import-validator check-command "pnpm add rеact"
+npm-import-validator scan src --strict           # exit 1 on blocked (or, with --strict, warned) packages
+npm-import-validator hook claude-code            # hook protocol on stdin/stdout (also: cursor, antigravity)
+npm-import-validator mcp                         # MCP server over stdio
+```
+
+After setup it lives at `~/.npm-import-validator/cli.js`, so run it as `node ~/.npm-import-validator/cli.js …`. From a clone, run `node dist/cli.js …` after `npm run package`.
 
 ## Features
 
@@ -94,6 +147,7 @@ These messages are shortened; the real ones carry more detail. The 💡 Quick Fi
 | `npmImportValidator.trustedPackages` | `[]` | Packages you've verified. The name checks skip them, but malware advisories still apply |
 | `npmImportValidator.newPackageAgeThresholdDays` | `30` | Packages not in `package.json` that are younger than this count as a slopsquat risk |
 | `npmImportValidator.minDownloadsThreshold` | `100` | Packages not in `package.json` with fewer monthly downloads than this count as a slopsquat risk |
+| `npmImportValidator.registerMcpServer` | `true` | Offer the MCP tools to VS Code agents such as Copilot (VS Code 1.101+) |
 
 <details>
 <summary><strong>Validation, performance and exclusions</strong></summary>
@@ -124,6 +178,7 @@ These messages are shortened; the real ones carry more detail. The 💡 Quick Fi
 | **Trust Package in NPM Import Validator** | Add a package to `trustedPackages` |
 | **Show All NPM Imports** / **Show NPM Import Validator Statistics** | Sidebar and statistics views |
 | **Clear NPM Import Validator Cache** | Forget cached registry and advisory data |
+| **Set Up AI Agent Protection** / **Remove AI Agent Protection** | Add or remove the install guard, MCP tools and rules for Claude Code, Cursor, Antigravity and Copilot |
 
 ## How it works
 
@@ -139,7 +194,7 @@ These messages are shortened; the real ones carry more detail. The 💡 Quick Fi
 
 ## Privacy
 
-Only **package names** leave your machine, never source code. They go to:
+Only **package names** leave your machine, never source code. That holds for the extension, the agent hooks and the MCP tools. They go to:
 - `registry.npmjs.org` for metadata;
 - `api.npmjs.org` for download counts;
 - `api.osv.dev` for advisories. You can turn this off with `checkOsvVulnerabilities`.
@@ -171,7 +226,7 @@ npm run test:integration   # drives the extension in a real VS Code (needs netwo
 
 The integration suite opens [`test-fixtures/vibe-app`](test-fixtures/vibe-app) in VS Code 1.82.0, the minimum supported version. Set `VSCODE_TEST_VERSION=stable` to run it against the current release. The fixture deliberately references real malicious packages, so **don't install it**.
 
-The parser (`src/importParser.ts`), security engine (`src/securityAnalyzer.ts`, `src/security/`) and OSV client (`src/osvClient.ts`) have no `vscode` dependency. You can reuse them from a CLI or a pre-commit hook.
+The parser (`src/importParser.ts`), security engine (`src/securityAnalyzer.ts`, `src/security/`), OSV client (`src/osvClient.ts`) and agent guard (`src/core/`, `src/agent/`) have no `vscode` dependency. `npm run package` bundles them into `dist/cli.js`, a single file with no dependencies and an MCP server written from scratch, so a supply-chain guard doesn't bring a supply chain of its own. The `bin` entry in `package.json` means it can be published to npm as `npm-import-validator`.
 
 ## Contributing
 

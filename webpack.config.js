@@ -16,8 +16,11 @@ module.exports = (env, argv) => {
     // Set the appropriate mode
     mode: isProduction ? "production" : "development",
 
-    // The entry point of your extension
-    entry: "./src/extension.ts",
+    // Entry points: the VS Code extension and the standalone CLI / MCP server for AI agents
+    entry: {
+      extension: "./src/extension.ts",
+      cli: "./src/cliMain.ts",
+    },
 
     // Target Node.js environment
     target: "node",
@@ -25,7 +28,7 @@ module.exports = (env, argv) => {
     // Output configuration
     output: {
       path: path.resolve(__dirname, "dist"),
-      filename: "extension.js",
+      filename: "[name].js",
       libraryTarget: "commonjs2",
       devtoolModuleFilenameTemplate: "../[resource-path]",
       clean: true, // Clean the output directory before emit
@@ -76,7 +79,10 @@ module.exports = (env, argv) => {
       // Define environment variables
       new webpack.DefinePlugin({
         "process.env.NODE_ENV": JSON.stringify(isProduction ? "production" : "development"),
+        __NIV_VERSION__: JSON.stringify(require("./package.json").version),
       }),
+      // Make dist/cli.js directly executable (npm `bin`)
+      new webpack.BannerPlugin({ banner: "#!/usr/bin/env node", raw: true, entryOnly: true, include: /^cli\.js$/ }),
       // Add progress indicator
       new webpack.ProgressPlugin(),
     ],
