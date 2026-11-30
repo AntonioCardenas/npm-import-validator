@@ -37,8 +37,12 @@ export class SettingsTreeDataProvider
 
   async getChildren(element?: SettingsTreeItem): Promise<SettingsTreeItem[]> {
     if (!element) {
-      // Root level - show setting categories
       return [
+        new SettingsTreeItem(
+          "Security Settings",
+          vscode.TreeItemCollapsibleState.Expanded,
+          "securitySettings"
+        ),
         new SettingsTreeItem(
           "Validation Settings",
           vscode.TreeItemCollapsibleState.Expanded,
@@ -70,13 +74,78 @@ export class SettingsTreeDataProvider
           }
         ),
       ];
-    } else if (element.contextValue === "validationSettings") {
-      // Validation settings
+    }
+
+    if (element.contextValue === "securitySettings") {
       const config = vscode.workspace.getConfiguration("npmImportValidator");
-      const validateOnSave = config.get<boolean>("validateOnSave")
+      const enableSecurityChecks = config.get<boolean>(
+        "enableSecurityChecks",
+        true
+      )
         ? "Enabled"
         : "Disabled";
-      const validateOnOpen = config.get<boolean>("validateOnOpen")
+      const enableHomograph = config.get<boolean>(
+        "enableHomographDetection",
+        true
+      )
+        ? "Enabled"
+        : "Disabled";
+      const enableTyposquat = config.get<boolean>(
+        "enableTyposquatDetection",
+        true
+      )
+        ? "Enabled"
+        : "Disabled";
+      const enableTrust = config.get<boolean>("enableTrustAnalysis", true)
+        ? "Enabled"
+        : "Disabled";
+      const securitySeverity =
+        config.get<string>("securitySeverityLevel") || "error";
+      const trustedPackages = config.get<string[]>("trustedPackages") || [];
+
+      return [
+        new SettingsTreeItem(
+          `Security Checks: ${enableSecurityChecks}`,
+          vscode.TreeItemCollapsibleState.None
+        ),
+        new SettingsTreeItem(
+          `Homograph Detection: ${enableHomograph}`,
+          vscode.TreeItemCollapsibleState.None
+        ),
+        new SettingsTreeItem(
+          `Typosquat Detection: ${enableTyposquat}`,
+          vscode.TreeItemCollapsibleState.None
+        ),
+        new SettingsTreeItem(
+          `Trust & Slopsquat Analysis: ${enableTrust}`,
+          vscode.TreeItemCollapsibleState.None
+        ),
+        new SettingsTreeItem(
+          `Security Severity: ${securitySeverity}`,
+          vscode.TreeItemCollapsibleState.None
+        ),
+        new SettingsTreeItem(
+          `Trusted Packages: ${trustedPackages.length}`,
+          vscode.TreeItemCollapsibleState.None,
+          undefined,
+          {
+            command: "workbench.action.openSettings",
+            title: "Manage Trusted Packages",
+            arguments: ["npmImportValidator.trustedPackages"],
+          }
+        ),
+      ];
+    }
+
+    if (element.contextValue === "validationSettings") {
+      const config = vscode.workspace.getConfiguration("npmImportValidator");
+      const validateOnSave = config.get<boolean>("validateOnSave", true)
+        ? "Enabled"
+        : "Disabled";
+      const validateOnOpen = config.get<boolean>("validateOnOpen", true)
+        ? "Enabled"
+        : "Disabled";
+      const validateOnType = config.get<boolean>("validateOnType", true)
         ? "Enabled"
         : "Disabled";
       const severityLevel = config.get<string>("severityLevel") || "warning";
@@ -91,12 +160,17 @@ export class SettingsTreeDataProvider
           vscode.TreeItemCollapsibleState.None
         ),
         new SettingsTreeItem(
+          `Validate on Type: ${validateOnType}`,
+          vscode.TreeItemCollapsibleState.None
+        ),
+        new SettingsTreeItem(
           `Severity Level: ${severityLevel}`,
           vscode.TreeItemCollapsibleState.None
         ),
       ];
-    } else if (element.contextValue === "frameworkSettings") {
-      // Framework settings
+    }
+
+    if (element.contextValue === "frameworkSettings") {
       const config = vscode.workspace.getConfiguration("npmImportValidator");
       const frameworkSeverityLevel =
         config.get<string>("frameworkSeverityLevel") || "info";
@@ -112,7 +186,7 @@ export class SettingsTreeDataProvider
           vscode.TreeItemCollapsibleState.None
         ),
         new SettingsTreeItem(
-          `Manage Framework Packages`,
+          "Manage Framework Packages",
           vscode.TreeItemCollapsibleState.None,
           undefined,
           {
@@ -122,8 +196,9 @@ export class SettingsTreeDataProvider
           }
         ),
       ];
-    } else if (element.contextValue === "performanceSettings") {
-      // Performance settings
+    }
+
+    if (element.contextValue === "performanceSettings") {
       const config = vscode.workspace.getConfiguration("npmImportValidator");
       const maxFiles = config.get<number>("maxFilesToProcess") || 1000;
       const batchSize = config.get<number>("processingBatchSize") || 20;
@@ -132,10 +207,6 @@ export class SettingsTreeDataProvider
       return [
         new SettingsTreeItem(
           `Max Files: ${maxFiles}`,
-          vscode.TreeItemCollapsibleState.None
-        ),
-        new SettingsTreeItem(
-          `Batch Size: ${batchSize}`,
           vscode.TreeItemCollapsibleState.None
         ),
         new SettingsTreeItem(
@@ -157,19 +228,22 @@ export class SettingsTreeDataProvider
           }
         ),
       ];
-    } else if (element.contextValue === "exclusionSettings") {
-      // Exclusion settings
+    }
+
+    if (element.contextValue === "exclusionSettings") {
       const config = vscode.workspace.getConfiguration("npmImportValidator");
-      const excludeReactNextjs = config.get<boolean>("excludeReactNextjs")
+      const excludeReactNextjs = config.get<boolean>("excludeReactNextjs", true)
         ? "Enabled"
         : "Disabled";
       const excludeOtherExtensions = config.get<boolean>(
-        "excludeOtherExtensions"
+        "excludeOtherExtensions",
+        true
       )
         ? "Enabled"
         : "Disabled";
       const excludeCommonFrameworks = config.get<boolean>(
-        "excludeCommonFrameworks"
+        "excludeCommonFrameworks",
+        true
       )
         ? "Enabled"
         : "Disabled";
@@ -188,7 +262,7 @@ export class SettingsTreeDataProvider
           vscode.TreeItemCollapsibleState.None
         ),
         new SettingsTreeItem(
-          `Manage Exclude Patterns`,
+          "Manage Exclude Patterns",
           vscode.TreeItemCollapsibleState.None,
           undefined,
           {
