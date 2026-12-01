@@ -52,7 +52,10 @@ export type SecurityIssueKind =
   | "low-trust-metadata"
   | "install-scripts"
   | "deprecated"
-  | "malware-advisory";
+  | "unmaintained"
+  | "ghost-dependency"
+  | "malware-advisory"
+  | "vulnerability-advisory";
 
 export interface ConfusableCharInfo {
   char: string;
@@ -76,11 +79,16 @@ export interface TrustMetadataInput {
   downloads?: number;
   createdAt?: string;
   modifiedAt?: string;
+  lastPublishedAt?: string;
   deprecated?: string;
+  installedDeprecated?: string;
+  resolvedInNodeModules?: string;
   hasInstallScripts?: boolean;
   maintainersCount?: number;
   hasRepository?: boolean;
   license?: string;
+  checkedVersion?: string;
+  latestVersion?: string;
   advisories?: { id: string; summary: string; isMalware: boolean }[];
 }
 
@@ -92,6 +100,13 @@ export interface AnalyzeImportSecurityOptions {
   enableTyposquatCheck?: boolean;
   enableTrustAnalysis?: boolean;
   enableSlopsquatCheck?: boolean;
+  enableDeprecatedCheck?: boolean;
+  detectDeprecatedPackages?: boolean;
+  enableUnmaintainedCheck?: boolean;
+  detectUnmaintainedPackages?: boolean;
+  enableGhostDependencyCheck?: boolean;
+  detectGhostDependencies?: boolean;
+  unmaintainedThresholdYears?: number;
   projectPackages?: Iterable<string>;
   trustedPackages?: Iterable<string>;
   newPackageAgeThresholdDays?: number;
@@ -124,8 +139,14 @@ function mapIssueTypeToFindingKind(type: SecurityIssueType): SecurityIssueKind {
       return "install-scripts";
     case "deprecated":
       return "deprecated";
+    case "unmaintained":
+      return "unmaintained";
+    case "ghost-dependency":
+      return "ghost-dependency";
     case "malware-advisory":
       return "malware-advisory";
+    case "vulnerability-advisory":
+      return "vulnerability-advisory";
     case "unlisted-package":
       return "low-trust-metadata";
   }
@@ -196,10 +217,15 @@ export function analyzeImportSecurityDetailed(
           downloads: metadata.downloads,
           createdAt: metadata.createdAt,
           modifiedAt: metadata.modifiedAt,
+          lastPublishedAt: metadata.lastPublishedAt,
           deprecated: metadata.deprecated,
+          installedDeprecated: metadata.installedDeprecated,
+          resolvedInNodeModules: metadata.resolvedInNodeModules,
           hasInstallScripts: metadata.hasInstallScripts,
           maintainersCount: metadata.maintainersCount,
           hasRepository: metadata.hasRepository,
+          checkedVersion: metadata.checkedVersion,
+          latestVersion: metadata.latestVersion,
           advisories: metadata.advisories,
         }
       : undefined;
@@ -211,6 +237,13 @@ export function analyzeImportSecurityDetailed(
       options?.enableTyposquatDetection ?? options?.enableTyposquatCheck ?? true,
     enableSlopsquatCheck:
       options?.enableTrustAnalysis ?? options?.enableSlopsquatCheck ?? true,
+    enableDeprecatedCheck:
+      options?.detectDeprecatedPackages ?? options?.enableDeprecatedCheck ?? true,
+    enableUnmaintainedCheck:
+      options?.detectUnmaintainedPackages ?? options?.enableUnmaintainedCheck ?? true,
+    enableGhostDependencyCheck:
+      options?.detectGhostDependencies ?? options?.enableGhostDependencyCheck ?? false,
+    unmaintainedThresholdYears: options?.unmaintainedThresholdYears,
     projectPackages: options?.projectPackages,
     trustedPackages: options?.trustedPackages,
     newPackageAgeThresholdDays: options?.newPackageAgeThresholdDays,

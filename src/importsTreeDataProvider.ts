@@ -3,7 +3,8 @@ import type { ImportValidator, ImportResult } from "./importValidator";
 import type { FileProcessor } from "./fileProcessor";
 import {
   type ExtendedImportResult,
-  getEffectiveSecurityFindings,
+  getSuspiciousSecurityFindings,
+  isDependencyHealthKind,
 } from "./diagnosticsManager";
 
 interface ExtendedStats {
@@ -123,7 +124,7 @@ export class ImportsTreeDataProvider
       )) as ExtendedImportResult[];
 
       const securityImports = results.filter(
-        (r) => !r.isBuiltin && getEffectiveSecurityFindings(r).length > 0
+        (r) => !r.isBuiltin && getSuspiciousSecurityFindings(r).length > 0
       );
       const builtinImports = results.filter((r) => Boolean(r.isBuiltin));
       const externalResults = results.filter((r) => !r.isBuiltin);
@@ -139,20 +140,20 @@ export class ImportsTreeDataProvider
 
       const items: ImportsTreeItem[] = [];
 
-      // 1. Security Warnings at top when present
+      // 1. Security & Health Warnings at top when present
       if (securityImports.length > 0) {
         const secGroup = new ImportsTreeItem(
-          `Security Warnings (${securityImports.length})`,
+          `Import Warnings (${securityImports.length})`,
           vscode.TreeItemCollapsibleState.Expanded,
           undefined,
           "securityWarnings"
         );
         secGroup.iconPath = new vscode.ThemeIcon(
-          "shield",
-          new vscode.ThemeColor("problemsErrorIcon.foreground")
+          "warning",
+          new vscode.ThemeColor("problemsWarningIcon.foreground")
         );
         secGroup.tooltip =
-          "Suspicious or risky package imports detected in this file";
+          "Security, ghost dependency, deprecated, or unmaintained package warnings in this file";
         items.push(secGroup);
       }
 
@@ -242,11 +243,11 @@ export class ImportsTreeDataProvider
         editor.document
       )) as ExtendedImportResult[];
       const securityImports = results.filter(
-        (r) => !r.isBuiltin && getEffectiveSecurityFindings(r).length > 0
+        (r) => !r.isBuiltin && getSuspiciousSecurityFindings(r).length > 0
       );
 
       return securityImports.map((result) => {
-        const findings = getEffectiveSecurityFindings(result);
+        const findings = getSuspiciousSecurityFindings(result);
         const top = findings[0];
         const command: vscode.Command = {
           command: "npm-import-validator.showPackageInfo",
@@ -266,12 +267,8 @@ export class ImportsTreeDataProvider
           : `${top.kind} (${top.severity})`;
         item.tooltip = findings.map((f) => `[${f.severity}] ${f.message}`).join("\n");
         item.iconPath = new vscode.ThemeIcon(
-          "shield",
-          new vscode.ThemeColor(
-            top.severity === "critical" || top.severity === "high"
-              ? "problemsErrorIcon.foreground"
-              : "problemsWarningIcon.foreground"
-          )
+          isDependencyHealthKind(top.kind) ? "warning" : "shield",
+          new vscode.ThemeColor("problemsWarningIcon.foreground")
         );
         return item;
       });

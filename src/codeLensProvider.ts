@@ -4,6 +4,7 @@ import type { PackageInfoProvider } from "./packageInfoProvider";
 import {
   type ExtendedImportResult,
   getSuspiciousSecurityFindings,
+  isDependencyHealthKind,
 } from "./diagnosticsManager";
 
 export class CodeLensProvider implements vscode.CodeLensProvider {
@@ -49,14 +50,25 @@ export class CodeLensProvider implements vscode.CodeLensProvider {
         continue;
       }
 
-      // Check security findings FIRST (even if in project or framework list).
-      // Low-severity findings are informational and keep the normal version lens.
+      // Check security & dependency health findings FIRST (even if in project or framework list).
+      // Orange for supply-chain security risks; yellow for ghost dependencies, deprecations, unmaintained libs.
       const findings = getSuspiciousSecurityFindings(result);
       if (findings.length > 0) {
         const topFinding = findings[0];
-        const title = topFinding.suggestedPackage
-          ? `⚠️ Suspicious (${topFinding.kind}): did you mean '${topFinding.suggestedPackage}'?`
-          : `⚠️ Suspicious (${topFinding.kind}): ${topFinding.message}`;
+        let title: string;
+        if (topFinding.kind === "ghost-dependency") {
+          title = `🟡 Ghost dependency (not in package.json)`;
+        } else if (topFinding.kind === "deprecated") {
+          title = `🟡 Deprecated: ${topFinding.message}`;
+        } else if (topFinding.kind === "unmaintained") {
+          title = `🟡 Unmaintained: ${topFinding.message}`;
+        } else if (isDependencyHealthKind(topFinding.kind)) {
+          title = `🟡 Warning (${topFinding.kind}): ${topFinding.message}`;
+        } else if (topFinding.suggestedPackage) {
+          title = `🟠 Security (${topFinding.kind}): did you mean '${topFinding.suggestedPackage}'?`;
+        } else {
+          title = `🟠 Security (${topFinding.kind}): ${topFinding.message}`;
+        }
 
         const lens = new vscode.CodeLens(result.range, {
           title,
@@ -76,8 +88,11 @@ export class CodeLensProvider implements vscode.CodeLensProvider {
       if (result.existsOnNpm) {
         if (result.packageInfo) {
           let trustBadge = " · ✓ verified";
-          if (result.packageInfo.deprecated) {
-            trustBadge = " · ⚠️ deprecated";
+          if (
+            result.packageInfo.deprecated ||
+            result.packageInfo.installedDeprecated
+          ) {
+            trustBadge = " · 🟡 deprecated";
           } else if (trustedPackages.includes(result.importName)) {
             trustBadge = " · ✓ trusted";
           } else if (result.isInProject) {

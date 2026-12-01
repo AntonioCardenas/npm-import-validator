@@ -99,8 +99,27 @@ export class SettingsTreeDataProvider
       const enableTrust = config.get<boolean>("enableTrustAnalysis", true)
         ? "Enabled"
         : "Disabled";
+      const detectGhost = config.get<boolean>("detectGhostDependencies", true)
+        ? "Enabled"
+        : "Disabled";
+      const detectDeprecated = config.get<boolean>(
+        "detectDeprecatedPackages",
+        true
+      )
+        ? "Enabled"
+        : "Disabled";
+      const detectUnmaintained = config.get<boolean>(
+        "detectUnmaintainedPackages",
+        true
+      )
+        ? "Enabled"
+        : "Disabled";
+      const unmaintainedYears = config.get<number>(
+        "unmaintainedThresholdYears",
+        3
+      );
       const securitySeverity =
-        config.get<string>("securitySeverityLevel") || "error";
+        config.get<string>("securitySeverityLevel") || "warning";
       const trustedPackages = config.get<string[]>("trustedPackages") || [];
 
       return [
@@ -118,6 +137,18 @@ export class SettingsTreeDataProvider
         ),
         new SettingsTreeItem(
           `Trust & Slopsquat Analysis: ${enableTrust}`,
+          vscode.TreeItemCollapsibleState.None
+        ),
+        new SettingsTreeItem(
+          `Ghost Dependencies: ${detectGhost}`,
+          vscode.TreeItemCollapsibleState.None
+        ),
+        new SettingsTreeItem(
+          `Deprecated Packages: ${detectDeprecated}`,
+          vscode.TreeItemCollapsibleState.None
+        ),
+        new SettingsTreeItem(
+          `Unmaintained Libraries: ${detectUnmaintained} (${unmaintainedYears}y)`,
           vscode.TreeItemCollapsibleState.None
         ),
         new SettingsTreeItem(

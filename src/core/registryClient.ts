@@ -21,10 +21,16 @@ export interface PackageMetadata {
   source?: "registry" | "project";
   createdAt?: string;
   modifiedAt?: string;
+  /** ISO date string of when the latest version was published on npm. */
+  lastPublishedAt?: string;
   deprecated?: string;
+  /** Deprecation message on the currently installed version when `latest` is not deprecated. */
+  installedDeprecated?: string;
   hasInstallScripts?: boolean;
   maintainersCount?: number;
   hasRepository?: boolean;
+  /** Exact version passed to OSV when querying advisories (installed version, or latest). */
+  advisoryVersion?: string;
   advisories?: OsvAdvisory[];
 }
 
@@ -43,7 +49,7 @@ interface NpmVersionManifest {
 }
 
 interface NpmPackument {
-  time?: { created?: string; modified?: string };
+  time?: Record<string, string | undefined>;
   maintainers?: unknown[];
 }
 
@@ -67,6 +73,7 @@ export interface RegistryClientOptions {
 
 const REGISTRY_URL = "https://registry.npmjs.org";
 const DOWNLOADS_URL = "https://api.npmjs.org/downloads/point/last-month";
+const DEPS_DEV_URL = "https://api.deps.dev/v3/systems/npm/packages";
 /**
  * Creation dates only matter for slopsquat checks on little-used packages, and the full
  * packument can be several MB for popular ones, so it is fetched only below this.
@@ -143,15 +150,26 @@ export class RegistryClient {
 
         const isInProject = options.isInProject ?? false;
         const advisoryVersion = options.advisoryVersion ?? manifest.version;
-        const [downloads, advisories] = await Promise.all([
+        const shouldCheckInstalledDeprecation =
+          Boolean(options.advisoryVersion) &&
+          options.advisoryVersion !== manifest.version &&
+          !manifest.deprecated;
+        const [downloads, advisories, installedDeprecated, depsDevPublishedAt] = await Promise.all([
           this.fetchDownloads(packageName),
           options.checkOsv === false
             ? Promise.resolve([] as OsvAdvisory[])
             : this.osvClient.queryPackage(packageName, advisoryVersion),
+          shouldCheckInstalledDeprecation && options.advisoryVersion
+            ? this.fetchVersionDeprecation(packageName, options.advisoryVersion)
+            : Promise.resolve(undefined),
+          manifest.version
+            ? this.fetchPublishedAt(packageName, manifest.version)
+            : Promise.resolve(undefined),
         ]);
 
         let createdAt: string | undefined;
         let modifiedAt: string | undefined;
+        let lastPublishedAt: string | undefined = depsDevPublishedAt;
         let maintainers = manifest.maintainers;
         if (!isInProject && (downloads === undefined || downloads < PACKUMENT_FETCH_MAX_DOWNLOADS)) {
           try {
@@ -160,6 +178,9 @@ export class RegistryClient {
             );
             createdAt = packument?.time?.created;
             modifiedAt = packument?.time?.modified;
+            if (!lastPublishedAt && manifest.version && packument?.time?.[manifest.version]) {
+              lastPublishedAt = packument.time[manifest.version];
+            }
             maintainers = packument?.maintainers ?? maintainers;
           } catch {
             // Publish history is optional; trust checks degrade gracefully without it.
@@ -182,10 +203,13 @@ export class RegistryClient {
           source: "registry",
           createdAt,
           modifiedAt,
+          lastPublishedAt,
           deprecated: typeof manifest.deprecated === "string" ? manifest.deprecated : undefined,
+          installedDeprecated,
           hasInstallScripts: Boolean(scripts.preinstall || scripts.install || scripts.postinstall),
           maintainersCount: Array.isArray(maintainers) ? maintainers.length : undefined,
           hasRepository: repository.length > 0,
+          advisoryVersion,
           advisories,
         };
       } catch (error) {
@@ -203,6 +227,32 @@ export class RegistryClient {
     try {
       const data = await this.fetchJson<{ downloads?: number }>(`${DOWNLOADS_URL}/${encodePackagePath(packageName)}`);
       return typeof data?.downloads === "number" ? data.downloads : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** Checks whether a specific installed version (older than latest) is marked deprecated on npm. */
+  private async fetchVersionDeprecation(packageName: string, version: string): Promise<string | undefined> {
+    try {
+      const data = await this.fetchJson<{ deprecated?: string }>(
+        `${REGISTRY_URL}/${encodePackagePath(packageName)}/${encodeURIComponent(version)}`
+      );
+      return typeof data?.deprecated === "string" && data.deprecated.trim().length > 0
+        ? data.deprecated
+        : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** Lightweight publish timestamp lookup for `latest` via deps.dev (~500 bytes vs multi-MB packument). */
+  private async fetchPublishedAt(packageName: string, version: string): Promise<string | undefined> {
+    try {
+      const data = await this.fetchJson<{ publishedAt?: string }>(
+        `${DEPS_DEV_URL}/${encodeURIComponent(packageName)}/versions/${encodeURIComponent(version)}`
+      );
+      return typeof data?.publishedAt === "string" ? data.publishedAt : undefined;
     } catch {
       return undefined;
     }

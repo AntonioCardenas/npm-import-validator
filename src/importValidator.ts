@@ -168,7 +168,8 @@ export class ImportValidator {
 
     const config = vscode.workspace.getConfiguration("npmImportValidator");
     const text = document.getText();
-    const parsed = isPackageJsonDocument(document)
+    const isPkgJson = isPackageJsonDocument(document);
+    const parsed = isPkgJson
       ? parsePackageJsonDependencies(text)
       : parseImports(text, { pathAliases: this.getPathAliases(config) });
 
@@ -209,7 +210,7 @@ export class ImportValidator {
 
       let security = securityByPackage.get(entry.packageName);
       if (!security) {
-        security = this.analyzeSecurity(entry.packageName, resolution, securityOptions);
+        security = this.analyzeSecurity(entry.packageName, resolution, securityOptions, isPkgJson);
         securityByPackage.set(entry.packageName, security);
       }
 
@@ -243,7 +244,9 @@ export class ImportValidator {
   ): Promise<PackageResolution> {
     const isInProject = this.packageInfoProvider.isPackageInProject(packageName);
     const cacheTimeout = (config.get<number>("cacheTimeout") || 86400) * 1000;
-    const cached = this.packageResolutionCache.get(packageName);
+    // Version-scoped so upgrading a package in node_modules drops its stale deprecation/advisory result.
+    const cacheKey = `${packageName}@${this.packageInfoProvider.getResolvedVersion(packageName) ?? "latest"}`;
+    const cached = this.packageResolutionCache.get(cacheKey);
     if (cached && cached.resolution.isInProject === isInProject && Date.now() - cached.timestamp < cacheTimeout) {
       return cached.resolution;
     }
@@ -272,33 +275,42 @@ export class ImportValidator {
       packageInfo,
       isInProject,
     };
-    this.packageResolutionCache.set(packageName, { resolution, timestamp: Date.now() });
+    this.packageResolutionCache.set(cacheKey, { resolution, timestamp: Date.now() });
     return resolution;
   }
 
   private analyzeSecurity(
     packageName: string,
     resolution: PackageResolution,
-    options: ReturnType<ImportValidator["getSecurityOptions"]>
+    options: ReturnType<ImportValidator["getSecurityOptions"]>,
+    isPackageJson = false
   ): Pick<ImportResult, "security" | "securityFindings"> {
     if (!options.enableSecurityChecks) {
       return {};
     }
     const info = resolution.packageInfo;
+    const resolvedInNodeModules = !resolution.isInProject
+      ? this.packageInfoProvider.getResolvedVersion(packageName)
+      : undefined;
     // Only describe registry trust when the registry actually answered; a package that
     // is only declared in package.json (offline) must not look "new" or "unpopular".
     const metadata: TrustMetadataInput = {
       existsOnNpm: resolution.existsOnNpm,
       isInProject: resolution.isInProject,
+      resolvedInNodeModules,
       ...(info && info.source !== "project"
         ? {
             downloads: info.downloads,
             createdAt: info.createdAt,
             modifiedAt: info.modifiedAt,
+            lastPublishedAt: info.lastPublishedAt,
             deprecated: info.deprecated,
+            installedDeprecated: info.installedDeprecated,
             hasInstallScripts: info.hasInstallScripts,
             maintainersCount: info.maintainersCount,
             hasRepository: info.hasRepository,
+            checkedVersion: info.advisoryVersion ?? info.version,
+            latestVersion: info.version,
             advisories: info.advisories,
           }
         : {}),
@@ -306,6 +318,8 @@ export class ImportValidator {
 
     const { result, findings } = analyzeImportSecurityDetailed(packageName, metadata, {
       ...options,
+      // Ghost dependencies only apply to code imports, never to entries inside package.json itself.
+      detectGhostDependencies: !isPackageJson && options.detectGhostDependencies,
       projectPackages: this.packageInfoProvider.getProjectPackages(),
     });
     return {
@@ -320,6 +334,10 @@ export class ImportValidator {
       enableHomographDetection: config.get<boolean>("enableHomographDetection", true),
       enableTyposquatDetection: config.get<boolean>("enableTyposquatDetection", true),
       enableTrustAnalysis: config.get<boolean>("enableTrustAnalysis", true),
+      detectGhostDependencies: config.get<boolean>("detectGhostDependencies", true),
+      detectDeprecatedPackages: config.get<boolean>("detectDeprecatedPackages", true),
+      detectUnmaintainedPackages: config.get<boolean>("detectUnmaintainedPackages", true),
+      unmaintainedThresholdYears: config.get<number>("unmaintainedThresholdYears", 3),
       trustedPackages: config.get<string[]>("trustedPackages") || [],
       newPackageAgeThresholdDays: config.get<number>("newPackageAgeThresholdDays", 30),
       minDownloadsThreshold: config.get<number>("minDownloadsThreshold", 100),

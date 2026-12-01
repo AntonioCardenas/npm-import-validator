@@ -199,6 +199,9 @@ export class CommandManager {
       ? packageInfo.downloads.toLocaleString()
       : "N/A";
     const createdText = escapeHtml(formatIsoDate(packageInfo?.createdAt));
+    const lastReleaseText = escapeHtml(
+      formatIsoDate(packageInfo?.lastPublishedAt)
+    );
     const maintainersText =
       packageInfo?.maintainersCount !== undefined
         ? String(packageInfo.maintainersCount)
@@ -236,17 +239,22 @@ export class CommandManager {
       );
 
     let trustBannerClass = "trust-ok";
-    let trustBannerLabel = "Verified — No Supply-Chain Warnings";
+    let trustBannerLabel = "Verified — No Security or Health Warnings";
     if (findings.length > 0) {
       const topSeverity = findings[0].severity;
       if (topSeverity === "critical" || topSeverity === "high") {
-        trustBannerClass = "trust-critical";
-        trustBannerLabel = `High Supply-Chain Risk (${findings.length} finding${
+        trustBannerClass = "trust-orange";
+        trustBannerLabel = `Action Needed — Security Risk (${findings.length} finding${
+          findings.length === 1 ? "" : "s"
+        })`;
+      } else if (topSeverity === "medium") {
+        trustBannerClass = "trust-yellow";
+        trustBannerLabel = `Dependency Caution (${findings.length} warning${
           findings.length === 1 ? "" : "s"
         })`;
       } else {
-        trustBannerClass = "trust-warning";
-        trustBannerLabel = `Supply-Chain Caution (${findings.length} finding${
+        trustBannerClass = "trust-yellow-soft";
+        trustBannerLabel = `Advisory Note (${findings.length} note${
           findings.length === 1 ? "" : "s"
         })`;
       }
@@ -286,10 +294,12 @@ export class CommandManager {
             .join("")}</ul>`
         : "";
 
-    const deprecatedBannerHtml = packageInfo?.deprecated
-      ? `<div class="deprecated-banner"><strong>Deprecated:</strong> ${escapeHtml(
-          packageInfo.deprecated
-        )}</div>`
+    const activeDeprecation =
+      packageInfo?.deprecated || packageInfo?.installedDeprecated;
+    const deprecatedBannerHtml = activeDeprecation
+      ? `<div class="deprecated-banner"><strong>${
+          packageInfo?.deprecated ? "Deprecated" : "Installed Version Deprecated"
+        }:</strong> ${escapeHtml(activeDeprecation)}</div>`
       : "";
 
     panel.webview.html = `<!DOCTYPE html>
@@ -355,20 +365,24 @@ export class CommandManager {
             border-radius: 4px;
           }
           .trust-ok {
-            background-color: rgba(46, 160, 67, 0.18);
+            background-color: rgba(46, 160, 67, 0.16);
             border-left: 4px solid #2ea043;
           }
-          .trust-warning {
-            background-color: rgba(210, 153, 34, 0.2);
-            border-left: 4px solid #d29922;
+          .trust-yellow-soft {
+            background-color: rgba(234, 179, 8, 0.12);
+            border-left: 4px solid #eab308;
           }
-          .trust-critical {
-            background-color: rgba(248, 81, 73, 0.2);
-            border-left: 4px solid #f85149;
+          .trust-yellow {
+            background-color: rgba(234, 179, 8, 0.2);
+            border-left: 4px solid #ca8a04;
+          }
+          .trust-orange {
+            background-color: rgba(234, 88, 12, 0.2);
+            border-left: 4px solid #ea580c;
           }
           .deprecated-banner {
-            background-color: rgba(210, 153, 34, 0.2);
-            border-left: 4px solid #d29922;
+            background-color: rgba(234, 179, 8, 0.18);
+            border-left: 4px solid #ca8a04;
             padding: 10px 12px;
             border-radius: 4px;
             margin-bottom: 16px;
@@ -408,16 +422,20 @@ export class CommandManager {
             border-radius: 3px;
             margin-right: 4px;
           }
-          .sev-critical, .sev-high {
-            background-color: #f85149;
+          .sev-critical {
+            background-color: #ea580c;
+            color: #ffffff;
+          }
+          .sev-high {
+            background-color: #d97706;
             color: #ffffff;
           }
           .sev-medium {
-            background-color: #d29922;
+            background-color: #ca8a04;
             color: #ffffff;
           }
           .sev-low {
-            background-color: #388bfd;
+            background-color: #a16207;
             color: #ffffff;
           }
           .stats {
@@ -541,6 +559,10 @@ export class CommandManager {
               <div class="trust-item">
                 <span class="trust-item-label">Published / Created</span>
                 <strong>${createdText}</strong>
+              </div>
+              <div class="trust-item">
+                <span class="trust-item-label">Last Release</span>
+                <strong>${lastReleaseText}</strong>
               </div>
               <div class="trust-item">
                 <span class="trust-item-label">Maintainers</span>

@@ -2,7 +2,7 @@
   "name": "npm-import-validator",
   "displayName": "NPM Import Validator",
   "description": "Stops malicious npm packages in AI-written code and AI agent installs: look-alike (homograph) names, typosquats, slopsquats and known malware, with quick fixes, install-time hooks and an MCP server",
-  "version": "1.2.0",
+  "version": "1.2.2",
   "publisher": "yeoudev",
   "author": {
     "name": "Antonio Cárdenas",
@@ -23,8 +23,8 @@
     "node": ">=18"
   },
   "categories": [
+    "AI",
     "Linters",
-    "Security",
     "Other"
   ],
   "keywords": [
@@ -154,7 +154,33 @@
         "npmImportValidator.checkOsvVulnerabilities": {
           "type": "boolean",
           "default": true,
-          "description": "Query OSV.dev for known malicious packages (MAL-*) and security advisories affecting the installed or latest version"
+          "description": "Query OSV.dev for known malicious packages (MAL-*) and version advisories affecting the installed or latest version"
+        },
+        "npmImportValidator.showVulnerabilityAdvisories": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show informational diagnostics for non-malware CVE/GHSA advisories on outdated installed versions (known MAL-* malware advisories are always reported when checkOsvVulnerabilities is enabled)"
+        },
+        "npmImportValidator.detectGhostDependencies": {
+          "type": "boolean",
+          "default": true,
+          "description": "Warn when an imported npm package is not declared in package.json (including hoisted phantom dependencies in node_modules)"
+        },
+        "npmImportValidator.detectDeprecatedPackages": {
+          "type": "boolean",
+          "default": true,
+          "description": "Warn when an imported package or its currently installed version is marked deprecated on npm"
+        },
+        "npmImportValidator.detectUnmaintainedPackages": {
+          "type": "boolean",
+          "default": true,
+          "description": "Warn when an imported package has not published a new release within the unmaintained threshold"
+        },
+        "npmImportValidator.unmaintainedThresholdYears": {
+          "type": "number",
+          "default": 3,
+          "minimum": 1,
+          "description": "Years without a new npm release before a package is flagged as potentially unmaintained (default: 3)"
         },
         "npmImportValidator.securitySeverityLevel": {
           "type": "string",
@@ -163,8 +189,8 @@
             "warning",
             "info"
           ],
-          "default": "error",
-          "description": "Diagnostic severity for critical/high security findings (medium findings are warnings, low are info)"
+          "default": "warning",
+          "description": "Maximum diagnostic severity for security findings (default: warning so warnings use yellow/orange instead of red)"
         },
         "npmImportValidator.trustedPackages": {
           "type": "array",
@@ -410,7 +436,7 @@
     "package": "webpack --mode production --devtool source-map",
     "compile-tests": "tsc -p . --outDir out",
     "watch-tests": "tsc -p . -w --outDir out",
-    "lint": "eslint src --ext ts",
+    "lint": "eslint src",
     "test": "npm run test:unit",
     "test:unit": "tsc -p tsconfig.unit.json && mocha \"out-unit/test/**/*.test.js\"",
     "pretest": "npm run compile && npm run lint",
@@ -418,19 +444,18 @@
     "prepublishOnly": "npm run package"
   },
   "devDependencies": {
-    "@types/glob": "^8.1.0",
+    "@eslint/js": "^10.0.1",
+    "@stylistic/eslint-plugin": "^6.0.1",
     "@types/mocha": "^10.0.1",
     "@types/node": "^18.19.0",
     "@types/vscode": "~1.82.0",
-    "@typescript-eslint/eslint-plugin": "^5.59.1",
-    "@typescript-eslint/parser": "^5.59.1",
     "@vscode/test-electron": "^3.1.0",
-    "eslint": "^8.39.0",
-    "glob": "^8.1.0",
+    "eslint": "^10.16.0",
     "mocha": "^10.2.0",
     "ts-loader": "^9.4.2",
     "typescript": "^5.0.4",
-    "webpack": "^5.81.0",
+    "typescript-eslint": "^8.74.0",
+    "webpack": "^5.113.0",
     "webpack-cli": "^5.0.2"
   }
 }

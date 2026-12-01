@@ -28,7 +28,9 @@ export interface AdvisoryInfo {
 export interface ExtendedPackageInfo extends PackageInfo {
   createdAt?: string;
   modifiedAt?: string;
+  lastPublishedAt?: string;
   deprecated?: string;
+  installedDeprecated?: string;
   hasInstallScripts?: boolean;
   maintainersCount?: number;
   advisories?: AdvisoryInfo[];
@@ -245,6 +247,16 @@ export function getEffectiveSecurityFindings(
   const enableHomograph = config.get<boolean>("enableHomographDetection", true);
   const enableTyposquat = config.get<boolean>("enableTyposquatDetection", true);
   const enableTrust = config.get<boolean>("enableTrustAnalysis", true);
+  const detectGhost = config.get<boolean>("detectGhostDependencies", true);
+  const detectDeprecated = config.get<boolean>("detectDeprecatedPackages", true);
+  const detectUnmaintained = config.get<boolean>(
+    "detectUnmaintainedPackages",
+    true
+  );
+  const showVulnerabilityAdvisories = config.get<boolean>(
+    "showVulnerabilityAdvisories",
+    true
+  );
 
   const rawFindings: NormalizedSecurityFinding[] = [];
 
@@ -288,16 +300,19 @@ export function getEffectiveSecurityFindings(
   const advisories = result.packageInfo?.advisories;
   if (advisories && advisories.length > 0) {
     const hasAdvisoryFinding = rawFindings.some(
-      (f) => f.kind === "malware-advisory"
+      (f) =>
+        f.kind === "malware-advisory" || f.kind === "vulnerability-advisory"
     );
     if (!hasAdvisoryFinding) {
       for (const advisory of advisories) {
+        const isMalware =
+          advisory.isMalware || advisory.id.toUpperCase().startsWith("MAL-");
         rawFindings.push({
-          kind: "malware-advisory",
-          severity: advisory.isMalware ? "critical" : "high",
-          message: advisory.isMalware
+          kind: isMalware ? "malware-advisory" : "vulnerability-advisory",
+          severity: isMalware ? "critical" : "low",
+          message: isMalware
             ? `Known malicious npm package (${advisory.id}): ${advisory.summary}`
-            : `Security advisory (${advisory.id}): ${advisory.summary}`,
+            : `Vulnerability advisory (${advisory.id}): ${advisory.summary}`,
         });
       }
     }
@@ -307,6 +322,18 @@ export function getEffectiveSecurityFindings(
   const filtered = rawFindings.filter((finding) => {
     if (isTrusted) {
       return finding.kind === "malware-advisory";
+    }
+    if (finding.kind === "vulnerability-advisory") {
+      return showVulnerabilityAdvisories;
+    }
+    if (finding.kind === "ghost-dependency") {
+      return detectGhost;
+    }
+    if (finding.kind === "deprecated") {
+      return detectDeprecated;
+    }
+    if (finding.kind === "unmaintained") {
+      return detectUnmaintained;
     }
     if (finding.kind === "homograph" || finding.kind === "zero-width") {
       return enableHomograph;
@@ -320,7 +347,6 @@ export function getEffectiveSecurityFindings(
       finding.kind === "low-trust-metadata" ||
       finding.kind === "install-script" ||
       finding.kind === "install-scripts" ||
-      finding.kind === "deprecated" ||
       finding.kind === "unlisted-package"
     ) {
       return enableTrust;
@@ -355,6 +381,15 @@ export function getSuspiciousSecurityFindings(
   result: ExtendedImportResult
 ): NormalizedSecurityFinding[] {
   return getEffectiveSecurityFindings(result).filter((f) => f.severity !== "low");
+}
+
+export function isDependencyHealthKind(kind: string): boolean {
+  return (
+    kind === "ghost-dependency" ||
+    kind === "deprecated" ||
+    kind === "unmaintained" ||
+    kind === "vulnerability-advisory"
+  );
 }
 
 export class DiagnosticsManager {
@@ -448,7 +483,7 @@ export class DiagnosticsManager {
     }
 
     const securitySeverityLevel =
-      config.get<string>("securitySeverityLevel") || "error";
+      config.get<string>("securitySeverityLevel") || "warning";
     const ignoredPackages = config.get<string[]>("ignoredPackages") || [];
     const trustedPackages = config.get<string[]>("trustedPackages") || [];
 
@@ -476,7 +511,9 @@ export class DiagnosticsManager {
         }
 
         const diagSeverity =
-          finding.kind === "deprecated"
+          finding.kind === "deprecated" ||
+          finding.kind === "unmaintained" ||
+          finding.kind === "ghost-dependency"
             ? vscode.DiagnosticSeverity.Warning
             : this.mapSecuritySeverity(finding.severity, securitySeverityLevel);
 
@@ -494,11 +531,19 @@ export class DiagnosticsManager {
           diagSeverity
         );
 
+        const firstAdvisoryId =
+          finding.kind === "vulnerability-advisory"
+            ? finding.message.match(/\b(?:GHSA|CVE|OSV)-[A-Za-z0-9-]+\b/)?.[0]
+            : undefined;
+        const targetUrl = firstAdvisoryId
+          ? `https://osv.dev/vulnerability/${encodeURIComponent(firstAdvisoryId)}`
+          : getSocketPackageUrl(result.importName);
+
         diagnostic.code = {
           value: `security:${finding.kind}${
             finding.suggestedPackage ? `:${finding.suggestedPackage}` : ""
           }`,
-          target: vscode.Uri.parse(getSocketPackageUrl(result.importName)),
+          target: vscode.Uri.parse(targetUrl),
         };
         diagnostic.source = this.extensionId;
 

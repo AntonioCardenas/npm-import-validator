@@ -119,14 +119,17 @@ export class HoverProvider implements vscode.HoverProvider {
       return new vscode.Hover(md, hoverRange);
     }
 
-    // 2. Security Alerts at top
+    // 2. Security Risks & Dependency Health Notes at top (orange for security risk, yellow for health/maintenance)
     const findings = getEffectiveSecurityFindings(matched);
+    const hasSuspiciousFindings = findings.some((f) => f.severity !== "low");
     if (findings.length > 0) {
       const highestSeverity = findings[0].severity;
       const headerIcon =
         highestSeverity === "critical" || highestSeverity === "high"
-          ? "$(shield) **SUPPLY-CHAIN SECURITY ALERT**"
-          : "$(warning) **Supply-Chain Trust Warning**";
+          ? "🟠 **Security Review Needed**"
+          : highestSeverity === "medium"
+          ? "🟡 **Dependency Warning**"
+          : "🟡 **Maintenance & Advisory Note**";
 
       md.appendMarkdown(`### ${headerIcon}\n\n`);
 
@@ -188,15 +191,16 @@ export class HoverProvider implements vscode.HoverProvider {
         ? " · $(package) *In package.json*"
         : "";
       const verifiedBadge =
-        findings.length === 0 ? " · $(verified) *Verified*" : "";
+        !hasSuspiciousFindings ? " · $(verified) *Verified*" : "";
 
       md.appendMarkdown(
         `### ${codeSpan(pkg.name)}${versionBadge}${projectBadge}${verifiedBadge}\n\n`
       );
 
-      if (pkg.deprecated) {
+      const activeDeprecation = pkg.deprecated || pkg.installedDeprecated;
+      if (activeDeprecation) {
         md.appendMarkdown(
-          `> $(warning) **Deprecated:** ${escapeMarkdown(pkg.deprecated)}\n\n`
+          `> 🟡 **${pkg.deprecated ? "Deprecated" : "Installed Version Deprecated"}:** ${escapeMarkdown(activeDeprecation)}\n\n`
         );
       }
 
@@ -221,6 +225,10 @@ export class HoverProvider implements vscode.HoverProvider {
       const createdFormatted = formatCreatedDate(pkg.createdAt);
       if (createdFormatted) {
         metaParts.push(`**Created:** ${createdFormatted}`);
+      }
+      const lastReleaseFormatted = formatCreatedDate(pkg.lastPublishedAt);
+      if (lastReleaseFormatted) {
+        metaParts.push(`**Last Release:** ${lastReleaseFormatted}`);
       }
       if (pkg.license) {
         metaParts.push(`**License:** ${escapeMarkdown(pkg.license)}`);

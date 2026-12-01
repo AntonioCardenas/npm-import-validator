@@ -269,13 +269,41 @@ describe("securityAnalyzer", () => {
       assert.strictEqual(result.highestRisk, "critical");
     });
 
-    it("flags ordinary vulnerability advisories as high", () => {
-      const result = analyzePackageSecurity("some-lib", {
+    it("reports ordinary GHSA/CVE advisories as low-risk vulnerability-advisory (not malware or suspicious)", () => {
+      const result = analyzePackageSecurity("webpack", {
         existsOnNpm: true,
         isInProject: true,
-        advisories: [{ id: "GHSA-xxxx-yyyy-zzzz", summary: "Prototype pollution", isMalware: false }],
+        checkedVersion: "5.97.1",
+        latestVersion: "5.113.0",
+        advisories: [
+          { id: "GHSA-38r7-794h-5758", summary: "buildHttp redirect bypass", isMalware: false },
+          { id: "GHSA-8fgc-7cc6-rx7x", summary: "buildHttp userinfo bypass", isMalware: false },
+        ],
       });
-      assert.strictEqual(result.highestRisk, "high");
+      assert.strictEqual(result.highestRisk, "low");
+      assert.strictEqual(result.isSuspicious, false);
+      assert.ok(
+        result.issues.some(
+          (i) =>
+            i.type === "vulnerability-advisory" &&
+            i.risk === "low" &&
+            i.message.includes("webpack@5.97.1") &&
+            i.message.includes("5.113.0")
+        )
+      );
+      // Trusted packages silence non-malware vulnerability advisories, but never MAL-* malware
+      const trustedResult = analyzePackageSecurity(
+        "webpack",
+        {
+          existsOnNpm: true,
+          isInProject: true,
+          checkedVersion: "5.97.1",
+          latestVersion: "5.113.0",
+          advisories: [{ id: "GHSA-38r7-794h-5758", summary: "buildHttp redirect bypass", isMalware: false }],
+        },
+        { trustedPackages: ["webpack"] }
+      );
+      assert.strictEqual(trustedResult.issues.length, 0);
     });
 
     it("flags deprecated packages as medium", () => {
@@ -286,6 +314,102 @@ describe("securityAnalyzer", () => {
       });
       assert.strictEqual(result.highestRisk, "medium");
       assert.ok(result.issues.some((i) => i.type === "deprecated" && i.message.includes("other-lib")));
+    });
+
+    it("flags installed-version deprecations even when latest is not deprecated", () => {
+      const result = analyzePackageSecurity("eslint", {
+        existsOnNpm: true,
+        isInProject: true,
+        checkedVersion: "8.57.0",
+        latestVersion: "9.18.0",
+        installedDeprecated: "This version is no longer supported.",
+      });
+      assert.strictEqual(result.highestRisk, "medium");
+      assert.ok(
+        result.issues.some(
+          (i) =>
+            i.type === "deprecated" &&
+            i.message.includes("eslint@8.57.0") &&
+            i.message.includes("9.18.0")
+        )
+      );
+    });
+
+    it("detects unmaintained libraries with no releases in 3+ years", () => {
+      const stale = analyzePackageSecurity("esprima", {
+        existsOnNpm: true,
+        isInProject: true,
+        lastPublishedAt: daysAgo(366 * 6),
+      });
+      assert.strictEqual(stale.highestRisk, "medium");
+      assert.ok(stale.issues.some((i) => i.type === "unmaintained" && i.message.includes("6+ years")));
+
+      // Actively maintained package is not flagged
+      const active = analyzePackageSecurity("webpack", {
+        existsOnNpm: true,
+        isInProject: true,
+        lastPublishedAt: daysAgo(30),
+      });
+      assert.strictEqual(active.issues.length, 0);
+
+      // Deprecated package is not double-flagged as unmaintained
+      const depAndOld = analyzePackageSecurity("request", {
+        existsOnNpm: true,
+        isInProject: true,
+        deprecated: "request has been deprecated",
+        lastPublishedAt: daysAgo(365 * 6),
+      });
+      assert.deepStrictEqual(
+        depAndOld.issues.map((i) => i.type),
+        ["deprecated"]
+      );
+    });
+
+    it("detects ghost dependencies (hoisted and undeclared) without flagging typosquats", () => {
+      const hoisted = analyzePackageSecurity(
+        "ms",
+        {
+          existsOnNpm: true,
+          isInProject: false,
+          downloads: 50_000_000,
+          resolvedInNodeModules: "2.1.3",
+        },
+        { enableGhostDependencyCheck: true }
+      );
+      assert.strictEqual(hoisted.highestRisk, "medium");
+      assert.ok(
+        hoisted.issues.some(
+          (i) => i.type === "ghost-dependency" && i.message.includes("hoisted v2.1.3")
+        )
+      );
+
+      const undeclaredCodeImport = analyzePackageSecurity(
+        "zod",
+        {
+          existsOnNpm: true,
+          isInProject: false,
+          downloads: 40_000_000,
+        },
+        { enableGhostDependencyCheck: true }
+      );
+      assert.ok(undeclaredCodeImport.issues.some((i) => i.type === "ghost-dependency"));
+
+      // Declared project package is NOT a ghost dependency
+      const declared = analyzePackageSecurity(
+        "zod",
+        { existsOnNpm: true, isInProject: true, downloads: 40_000_000 },
+        { enableGhostDependencyCheck: true }
+      );
+      assert.strictEqual(declared.issues.length, 0);
+
+      // Typosquats must NOT also suggest installing as a ghost dependency
+      const typo = analyzePackageSecurity(
+        "axois",
+        { existsOnNpm: true, isInProject: false, downloads: 500 },
+        { enableGhostDependencyCheck: true }
+      );
+      assert.ok(typo.issues.some((i) => i.type === "typosquat"));
+      assert.ok(!typo.issues.some((i) => i.type === "ghost-dependency"));
     });
 
     it("flags brand-new, barely downloaded undeclared packages as high slopsquat risk", () => {

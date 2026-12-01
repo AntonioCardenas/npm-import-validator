@@ -48,17 +48,17 @@ export class StatusBarManager {
     );
   }
 
-  // Set status when security findings exist
+  // Set status when security or dependency health warnings exist (uses warningBackground, never scary red)
   setSuspiciousImports(suspiciousCount: number, invalidCount = 0): void {
     const suffix = suspiciousCount === 1 ? "" : "s";
-    this.statusBarItem.text = `$(shield) ${suspiciousCount} Suspicious Import${suffix}`;
+    this.statusBarItem.text = `$(warning) ${suspiciousCount} Import Warning${suffix}`;
     const invalidNote =
       invalidCount > 0
         ? ` (${invalidCount} missing from npm registry)`
         : "";
-    this.statusBarItem.tooltip = `${suspiciousCount} suspicious npm import${suffix} flagged for supply-chain risk${invalidNote}. Click to re-validate.`;
+    this.statusBarItem.tooltip = `${suspiciousCount} npm import warning${suffix} (security, ghost dependency, deprecated, or unmaintained)${invalidNote}. Click to re-validate.`;
     this.statusBarItem.backgroundColor = new vscode.ThemeColor(
-      "statusBarItem.errorBackground"
+      "statusBarItem.warningBackground"
     );
   }
 

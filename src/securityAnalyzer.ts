@@ -8,7 +8,7 @@
  * - Missing-scope confusion & suspicious combo-squatting affixes ("combosquat")
  * - AI-hallucinated slopsquatting signals: brand-new age & ultra-low downloads ("slopsquat-risk")
  * - Risky preinstall/install/postinstall lifecycle scripts on undeclared packages ("install-script")
- * - Known OSV malware & vulnerability advisories ("malware-advisory")
+ * - Known OSV malware advisories ("malware-advisory") and version vulnerabilities ("vulnerability-advisory")
  * - Deprecated packages ("deprecated")
  *
  * Zero VS Code runtime dependencies so this module can run in Node unit tests, CLIs, and MCP tools.
@@ -30,7 +30,10 @@ export type SecurityIssueType =
   | "combosquat"
   | "slopsquat-risk"
   | "malware-advisory"
+  | "vulnerability-advisory"
   | "deprecated"
+  | "unmaintained"
+  | "ghost-dependency"
   | "install-script"
   | "unlisted-package";
 
@@ -56,10 +59,20 @@ export interface RegistryTrustMetadata {
   downloads?: number;
   createdAt?: string;
   modifiedAt?: string;
+  /** ISO date string of when the latest version was published on npm. */
+  lastPublishedAt?: string;
   deprecated?: string;
+  /** Deprecation message on the currently installed version when `latest` is not deprecated. */
+  installedDeprecated?: string;
+  /** Exact version resolved via hoisted `node_modules` when not declared in package.json (ghost dependency). */
+  resolvedInNodeModules?: string;
   hasInstallScripts?: boolean;
   maintainersCount?: number;
   hasRepository?: boolean;
+  /** Exact version that OSV advisories were queried for (installed or latest). */
+  checkedVersion?: string;
+  /** Latest published version on npm, when known. */
+  latestVersion?: string;
   advisories?: { id: string; summary: string; isMalware: boolean }[];
 }
 
@@ -67,10 +80,14 @@ export interface SecurityAnalysisOptions {
   enableHomographCheck?: boolean;
   enableTyposquatCheck?: boolean;
   enableSlopsquatCheck?: boolean;
+  enableDeprecatedCheck?: boolean;
+  enableUnmaintainedCheck?: boolean;
+  enableGhostDependencyCheck?: boolean;
   projectPackages?: Iterable<string>;
   trustedPackages?: Iterable<string>;
   newPackageAgeThresholdDays?: number;
   minDownloadsThreshold?: number;
+  unmaintainedThresholdYears?: number;
 }
 
 export interface SecurityAnalysisResult {
@@ -1095,7 +1112,11 @@ export function analyzePackageSecurity(
 
   // 3. Registry Trust, Advisories, Deprecation & Slopsquatting Evaluation
   if (metadata !== undefined) {
-    // 3a. OSV Malware & Vulnerability Advisories (always checked, even for trusted/installed packages!)
+    // 3a. OSV Malware & Vulnerability Advisories
+    // - MAL-* / CWE-506 malware advisories are ALWAYS critical (even for trusted/installed packages).
+    // - Ordinary CVE/GHSA advisories on a legitimate package are version-upgrade hints ("vulnerability-advisory",
+    //   low risk), NOT malware or supply-chain impersonation, so well-known packages like webpack or astro are
+    //   never mislabeled as "suspicious" or "malware-advisory".
     if (metadata.advisories && metadata.advisories.length > 0) {
       const malwareAdvisories = metadata.advisories.filter(
         (adv) => adv.isMalware || adv.id.toUpperCase().startsWith("MAL-")
@@ -1112,32 +1133,80 @@ export function analyzePackageSecurity(
             .join(", ")})! Do NOT install or execute.`,
           details: summaryText,
         });
-      } else {
+      } else if (!isExplicitlyTrusted) {
         const summaryText = metadata.advisories
           .map((adv) => `${adv.id}${adv.summary ? `: ${adv.summary}` : ""}`)
           .join("; ");
+        const ids = metadata.advisories.map((a) => a.id).join(", ");
+        const count = metadata.advisories.length;
+        const noun = count === 1 ? "advisory" : "advisories";
+        const checkedVer = metadata.checkedVersion;
+        const latestVer = metadata.latestVersion;
+        const subject = checkedVer ? `'${packageName}@${checkedVer}'` : `Package '${packageName}'`;
+        const upgradeHint =
+          checkedVer && latestVer && checkedVer !== latestVer
+            ? ` Latest version is ${latestVer}.`
+            : "";
         issues.push({
-          type: "malware-advisory",
-          risk: "high",
-          message: `Package '${packageName}' has ${metadata.advisories.length} known security vulnerability advisory/advisories (${metadata.advisories
-            .map((a) => a.id)
-            .join(", ")}).`,
+          type: "vulnerability-advisory",
+          risk: "low",
+          message: `${subject} has ${count} known vulnerability ${noun} (${ids}).${upgradeHint}`,
           details: summaryText,
         });
       }
     }
 
-    // 3b. Deprecation Warning
-    if (metadata.deprecated && !isExplicitlyTrusted) {
-      issues.push({
-        type: "deprecated",
-        risk: "medium",
-        message: `Package '${packageName}' is deprecated: ${metadata.deprecated}`,
-        details: metadata.deprecated,
-      });
+    // 3b. Deprecation Warning (package-level OR installed-version deprecation)
+    const enableDeprecated = options?.enableDeprecatedCheck ?? true;
+    const isDeprecated = Boolean(metadata.deprecated || metadata.installedDeprecated);
+    if (enableDeprecated && !isExplicitlyTrusted) {
+      if (metadata.deprecated) {
+        issues.push({
+          type: "deprecated",
+          risk: "medium",
+          message: `Package '${packageName}' is deprecated: ${metadata.deprecated}`,
+          details: metadata.deprecated,
+        });
+      } else if (metadata.installedDeprecated) {
+        const installedTag = metadata.checkedVersion
+          ? `'${packageName}@${metadata.checkedVersion}'`
+          : `Installed version of '${packageName}'`;
+        const latestHint =
+          metadata.latestVersion && metadata.latestVersion !== metadata.checkedVersion
+            ? ` (latest version is ${metadata.latestVersion})`
+            : "";
+        issues.push({
+          type: "deprecated",
+          risk: "medium",
+          message: `${installedTag} is deprecated: ${metadata.installedDeprecated}${latestHint}`,
+          details: metadata.installedDeprecated,
+        });
+      }
     }
 
-    // 3c. Slopsquatting & Undeclared Dependency Trust Signals
+    // 3c. Unmaintained / Stale Library Detection (no new releases for >= N years)
+    const enableUnmaintained = options?.enableUnmaintainedCheck ?? true;
+    if (enableUnmaintained && !isExplicitlyTrusted && !isDeprecated && metadata.lastPublishedAt) {
+      const lastPublishedMs = Date.parse(metadata.lastPublishedAt);
+      if (!Number.isNaN(lastPublishedMs)) {
+        const thresholdYears = Math.max(1, options?.unmaintainedThresholdYears ?? 3);
+        const ageYears = (Date.now() - lastPublishedMs) / (1000 * 60 * 60 * 24 * 365.25);
+        if (ageYears >= thresholdYears) {
+          const wholeYears = Math.floor(ageYears);
+          const dateStr = new Date(lastPublishedMs).toISOString().slice(0, 10);
+          issues.push({
+            type: "unmaintained",
+            risk: "medium",
+            message: `Package '${packageName}' appears unmaintained — no new release in ${wholeYears}+ year${
+              wholeYears === 1 ? "" : "s"
+            } (last published ${dateStr}).`,
+            details: `Libraries without releases for ${thresholdYears}+ years may have unpatched bugs or incompatible tooling. Consider checking for an actively maintained alternative.`,
+          });
+        }
+      }
+    }
+
+    // 3d. Slopsquatting & Undeclared Dependency Trust Signals
     if (enableSlopsquat && !isExplicitlyTrusted && metadata.existsOnNpm && !metadata.isInProject) {
       const ageThresholdDays = options?.newPackageAgeThresholdDays ?? 30;
       const minDownloadsThreshold = options?.minDownloadsThreshold ?? 100;
@@ -1214,6 +1283,43 @@ export function analyzePackageSecurity(
           risk: "low",
           message: `Undeclared package '${packageName}' has limited provenance metadata (no repository link, single maintainer, < 1,000 downloads).`,
           details: "Verify package ownership before adding it to package.json.",
+        });
+      }
+    }
+
+    // 3e. Ghost / Phantom Dependency Detection (imported in code without being listed in package.json)
+    // Suppressed when an attack/impersonation/slopsquat finding is already present so we never
+    // suggest adding a suspicious or mistyped package to package.json.
+    const enableGhost = options?.enableGhostDependencyCheck === true;
+    const hasSupplyChainThreat = issues.some(
+      (i) =>
+        i.type === "homograph" ||
+        i.type === "zero-width" ||
+        i.type === "typosquat" ||
+        i.type === "combosquat" ||
+        i.type === "malware-advisory" ||
+        i.type === "slopsquat-risk"
+    );
+    if (
+      enableGhost &&
+      !isExplicitlyTrusted &&
+      !hasSupplyChainThreat &&
+      metadata.existsOnNpm &&
+      !metadata.isInProject
+    ) {
+      if (metadata.resolvedInNodeModules) {
+        issues.push({
+          type: "ghost-dependency",
+          risk: "medium",
+          message: `Ghost dependency '${packageName}' (hoisted v${metadata.resolvedInNodeModules} in node_modules) is imported directly without being declared in package.json.`,
+          details: `This import only resolves because another package hoisted '${packageName}' into node_modules. Add it explicitly to package.json so updates or pnpm/Yarn PnP do not break your build.`,
+        });
+      } else {
+        issues.push({
+          type: "ghost-dependency",
+          risk: "medium",
+          message: `Ghost / undeclared dependency '${packageName}' is imported in code but not listed in package.json.`,
+          details: `Add '${packageName}' to package.json (e.g. npm install ${packageName}) so builds and deployments stay reproducible.`,
         });
       }
     }

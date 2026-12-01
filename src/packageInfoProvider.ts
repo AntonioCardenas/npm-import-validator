@@ -20,9 +20,9 @@ interface CacheEntry {
   timestamp: number;
 }
 
-/** Bumped whenever PackageInfo's shape changes so stale persisted entries are dropped. */
-const CACHE_STORAGE_KEY = "npmPackageInfoCache.v2";
-const LEGACY_CACHE_STORAGE_KEY = "npmPackageInfoCache";
+/** Bumped whenever PackageInfo's shape or cache keying changes so stale entries are dropped. */
+const CACHE_STORAGE_KEY = "npmPackageInfoCache.v4";
+const LEGACY_CACHE_STORAGE_KEYS = ["npmPackageInfoCache", "npmPackageInfoCache.v2", "npmPackageInfoCache.v3"];
 /** Transient failures (offline, timeouts) are only remembered briefly. */
 const FAILURE_CACHE_MS = 5 * 60 * 1000;
 
@@ -43,8 +43,10 @@ export class PackageInfoProvider {
     if (cachedData) {
       this.packageInfoCache = new Map(Object.entries(cachedData));
     }
-    if (this.storage.get(LEGACY_CACHE_STORAGE_KEY) !== undefined) {
-      void this.storage.update(LEGACY_CACHE_STORAGE_KEY, undefined);
+    for (const legacyKey of LEGACY_CACHE_STORAGE_KEYS) {
+      if (this.storage.get(legacyKey) !== undefined) {
+        void this.storage.update(legacyKey, undefined);
+      }
     }
 
     this.projectPackagesReady = this.loadProjectPackages();
@@ -176,44 +178,50 @@ export class PackageInfoProvider {
   // Registry metadata
   // ---------------------------------------------------------------------------
 
+  /** Version-scoped cache key so upgrading a package in node_modules refreshes its OSV advisories. */
+  private getCacheKey(packageName: string): string {
+    return `${packageName}@${this.getResolvedVersion(packageName) ?? "latest"}`;
+  }
+
   async getPackageInfo(packageName: string): Promise<PackageInfo | null> {
     const cacheTimeout =
       vscode.workspace.getConfiguration("npmImportValidator").get<number>("cacheTimeout") || 86400;
     const now = Date.now();
+    const cacheKey = this.getCacheKey(packageName);
 
-    const cached = this.packageInfoCache.get(packageName);
+    const cached = this.packageInfoCache.get(cacheKey);
     if (cached && now - cached.timestamp < cacheTimeout * 1000) {
       return this.withProjectState(cached.info, packageName);
     }
 
-    const failedAt = this.failureCache.get(packageName);
+    const failedAt = this.failureCache.get(cacheKey);
     if (failedAt !== undefined && now - failedAt < FAILURE_CACHE_MS) {
       return this.minimalProjectInfo(packageName);
     }
 
-    const pending = this.inFlight.get(packageName);
+    const pending = this.inFlight.get(cacheKey);
     if (pending) {
       return pending;
     }
 
-    const request = this.resolvePackageInfo(packageName).finally(() => {
-      this.inFlight.delete(packageName);
+    const request = this.resolvePackageInfo(packageName, cacheKey).finally(() => {
+      this.inFlight.delete(cacheKey);
     });
-    this.inFlight.set(packageName, request);
+    this.inFlight.set(cacheKey, request);
     return request;
   }
 
-  private async resolvePackageInfo(packageName: string): Promise<PackageInfo | null> {
+  private async resolvePackageInfo(packageName: string, cacheKey: string): Promise<PackageInfo | null> {
     try {
       const info = await this.fetchPackageInfoFromNpm(packageName);
-      this.packageInfoCache.set(packageName, { info, timestamp: Date.now() });
-      this.failureCache.delete(packageName);
+      this.packageInfoCache.set(cacheKey, { info, timestamp: Date.now() });
+      this.failureCache.delete(cacheKey);
       this.saveCache();
       return this.withProjectState(info, packageName);
     } catch (error) {
       console.error(`Error fetching package info for ${packageName}:`, error);
       // Don't persist transient failures; retry after FAILURE_CACHE_MS.
-      this.failureCache.set(packageName, Date.now());
+      this.failureCache.set(cacheKey, Date.now());
       return this.minimalProjectInfo(packageName);
     }
   }
